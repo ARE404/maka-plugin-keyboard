@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "maka.keyboard",
+  "displayName": "Keyboard Tools",
+  "description": "Create key mappings and inspect focused keyboard events in Maka for macOS.",
+  "localizations": {
+    "zh-CN": {
+      "displayName": "键位映射",
+      "description": "在 macOS Maka 中设置键位映射并查看当前焦点收到的按键事件。"
+    }
+  },
+  "application": {
+    "ui": {
+      "module": "ui.js",
+      "configuration": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "imports": {},
+      "contributions": {
+        "tool": {
+          "kind": "view",
+          "contract": "maka.quick-launcher.tool"
+        },
+        "preferences": {
+          "kind": "settings",
+          "title": "Keyboard Tools"
+        },
+        "events": {
+          "kind": "view",
+          "contract": "maka.quick-launcher.panel"
+        }
+      }
+    }
+  }
+}

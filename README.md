@@ -1,9 +1,7 @@
-# 快捷键 · Keyboard Tools
+# 快捷键 · Keyboard Tools for Maka
 
-在 Maka 的社区插件中搜索「快捷键」，点击安装。也可从本仓库 Release 下载 plugin.maka-plugin。搜索关键词为 快捷键 键位映射 按键事件。
+在 Maka 社区插件中搜索「快捷键」或「键位映射」并安装。v0.2.0 供采用 [Apache Maka PR #7511](https://github.com/apache/maka/pull/7511) 原生接口的 macOS 桌面构建使用。正式发行支持版本待上游合并和发行后确认。
 
-## macOS 兼容性
+在快捷工具设置中添加规则，或在快捷面板输入 `remap ctrl + j = left` 保存规则。查看映射表并在原生确认框中启用，按系统提示检查辅助功能与输入监控权限。输入 `event` 打开事件面板。点击录入控件后，只有它获得焦点期间的按键才会显示。禁用插件可撤销当前映射。
 
-此版本分发插件界面。完整功能需要基于 bd23c087a9 的配套 Maka 桌面宿主，原生集成须已编入该宿主。官方 0.3.0-nightly.20261123.10 和 0.3.0-nightly.20261201.39 支持安装此包，缺少上述宿主接口。在这两个版本中，安装完成后仍无法执行该插件的原生功能。Release 仅含插件包。
-
-安装包 SHA-256 为 2997a7d7e0e2798e0b22cf82759cc7859713abb8d88602446213690b9474b8a8。
+[适配 PR 的 v0.2.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.2.0) · [旧版 Keyboard Preview 的 v0.1.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.1.0)

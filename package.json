@@ -1,0 +1,13 @@
+{
+  "name": "maka-plugin-keyboard",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Global keyboard remapping plugin for Maka on macOS, powered by official desktop capability leases and pure-Rust CGEventTap keyMapping.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "build": "sh scripts/build.sh",
+    "test": "node --test tests/*.test.ts",
+    "check": "node scripts/check-bundle.mjs"
+  }
+}

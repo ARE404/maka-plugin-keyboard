@@ -1,1 +1,93 @@
-{"schemaVersion":1,"id":"maka.keyboard","displayName":"Keyboard Tools","description":"Manage keyboard remapping rules in Maka for macOS.","application":{"ui":{"module":"ui.js","configuration":{"type":"object","properties":{},"required":[],"additionalProperties":false},"imports":{},"contributions":{"preferences":{"kind":"settings","title":{"fallback":"Remap keys","translations":{"zh-CN":"键位映射","zh-TW":"鍵位映射","zh-HK":"鍵位映射","ja":"キーの割り当てを変更","ko":"키 재매핑","es":"Reasignar teclas","fr":"Réaffecter les touches","de":"Tasten neu belegen","pt-BR":"Remapear teclas","ru":"Переназначить клавиши","it":"Riassegna tasti"}}},"events":{"kind":"view","contract":"maka.quick-launcher.panel"},"tool":{"kind":"view","contract":"maka.quick-launcher.tool"}}}},"localizations":{"zh-CN":{"displayName":"键盘工具","description":"在 macOS 版 Maka 中管理键位映射规则。"},"zh-TW":{"displayName":"鍵盤工具","description":"在 macOS 版 Maka 中管理鍵位映射規則。"},"zh-HK":{"displayName":"鍵盤工具","description":"在 macOS 版 Maka 中管理鍵位映射規則。"},"ja":{"displayName":"キーボードツール","description":"macOS 版 Maka でキー割り当てルールを管理します。"},"ko":{"displayName":"키보드 도구","description":"macOS용 Maka에서 키 재매핑 규칙을 관리합니다."},"es":{"displayName":"Herramientas de teclado","description":"Administra las reglas de reasignación de teclas en Maka para macOS."},"fr":{"displayName":"Outils clavier","description":"Gérez les règles de réaffectation des touches dans Maka pour macOS."},"de":{"displayName":"Tastaturwerkzeuge","description":"Tastenbelegungen in Maka für macOS verwalten."},"pt-BR":{"displayName":"Ferramentas de teclado","description":"Gerencie regras de remapeamento de teclas no Maka para macOS."},"ru":{"displayName":"Инструменты клавиатуры","description":"Управляйте правилами переназначения клавиш в Maka для macOS."},"it":{"displayName":"Strumenti tastiera","description":"Gestisci le regole di rimappatura dei tasti in Maka per macOS."}}}
+{
+  "schemaVersion": 1,
+  "id": "maka.keyboard",
+  "displayName": "Keyboard Tools",
+  "description": "Remap global keyboard shortcuts on macOS with Maka's native keyMapping lease.",
+  "icon": "command",
+  "application": {
+    "ui": {
+      "module": "ui.js",
+      "configuration": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "imports": {},
+      "desktopCapabilities": [
+        "keyMapping"
+      ],
+      "contributions": {
+        "preferences": {
+          "kind": "settings",
+          "title": {
+            "fallback": "Remap keys",
+            "translations": {
+              "zh-CN": "键位映射",
+              "zh-TW": "鍵位映射",
+              "zh-HK": "鍵位映射",
+              "ja": "キー割り当て",
+              "ko": "키 재매핑",
+              "es": "Reasignar teclas",
+              "fr": "Réaffecter les touches",
+              "de": "Tasten neu belegen",
+              "pt-BR": "Remapear teclas",
+              "ru": "Переназначить клавиши",
+              "it": "Riassegna tasti"
+            }
+          }
+        },
+        "tool": {
+          "kind": "view",
+          "contract": "maka.quick-launcher.tool"
+        }
+      }
+    }
+  },
+  "localizations": {
+    "zh-CN": {
+      "displayName": "键盘工具",
+      "description": "在 macOS 版 Maka 中基于官方键位映射租约管理全局快捷键改键规则。"
+    },
+    "zh-TW": {
+      "displayName": "鍵盤工具",
+      "description": "在 macOS 版 Maka 中透過官方鍵位映射租約管理全域快捷鍵改鍵規則。"
+    },
+    "zh-HK": {
+      "displayName": "鍵盤工具",
+      "description": "在 macOS 版 Maka 中透過官方鍵位映射租約管理全域快捷鍵改鍵規則。"
+    },
+    "ja": {
+      "displayName": "キーボードツール",
+      "description": "macOS 版 Maka の公式キー割り当てリースでグローバルショートカットを再割り当てします。"
+    },
+    "ko": {
+      "displayName": "키보드 도구",
+      "description": "macOS용 Maka의 공식 키 매핑 리스로 전역 단축키 재매핑 규칙을 관리합니다."
+    },
+    "es": {
+      "displayName": "Herramientas de teclado",
+      "description": "Reasigna atajos de teclado globales en Maka para macOS mediante el permiso oficial de mapeo de teclas."
+    },
+    "fr": {
+      "displayName": "Outils clavier",
+      "description": "Réaffectez vos raccourcis clavier globaux dans Maka pour macOS avec le bail officiel de mappage."
+    },
+    "de": {
+      "displayName": "Tastaturwerkzeuge",
+      "description": "Globale Tastaturkürzel in Maka für macOS mit der offiziellen Tastenbelegungs-Freigabe neu belegen."
+    },
+    "pt-BR": {
+      "displayName": "Ferramentas de teclado",
+      "description": "Remapeie atalhos de teclado globais no Maka para macOS com a concessão oficial de mapeamento."
+    },
+    "ru": {
+      "displayName": "Инструменты клавиатуры",
+      "description": "Переназначайте глобальные сочетания клавиш в Maka для macOS через официальную аренду keyMapping."
+    },
+    "it": {
+      "displayName": "Strumenti tastiera",
+      "description": "Riassegna le scorciatoie da tastiera globali in Maka per macOS con la concessione ufficiale keyMapping."
+    }
+  }
+}

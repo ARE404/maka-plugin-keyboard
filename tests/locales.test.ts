@@ -72,15 +72,32 @@ test('normalizeLocale and tr interpolation work for regional tags', () => {
   assert.equal(tr('Active · {count} rules', { count: 3 }, 'en'), 'Active · 3 rules');
 });
 
-test('maka.extension.json covers all 11 non-English localizations and preferences titles', () => {
+test('maka.extension.json version matches package.json and covers all 11 non-English localizations cleanly', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const manifest = JSON.parse(readFileSync(join(root, 'maka.extension.json'), 'utf8'));
+  assert.equal(manifest.version, pkg.version);
   const nonEn = SUPPORTED_LOCALES.filter((l) => l !== 'en');
   for (const locale of nonEn) {
     assert.ok(manifest.localizations[locale]?.displayName, `manifest missing displayName for ${locale}`);
     assert.ok(manifest.localizations[locale]?.description, `manifest missing description for ${locale}`);
     assert.ok(
+      !/keyMapping|event tap|CGEventTap/i.test(manifest.localizations[locale].description),
+      `internal jargon in manifest description for ${locale}`,
+    );
+    assert.ok(
       manifest.application.ui.contributions.preferences.title.translations[locale],
       `manifest missing preferences title translation for ${locale}`,
     );
+  }
+});
+
+test('all 12 locale catalogs contain zero internal jargon leaks', () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    for (const [key, value] of Object.entries(LOCALE_CATALOGS[locale])) {
+      assert.ok(
+        !/keyMapping|event tap|CGEventTap/i.test(value),
+        `internal jargon leaked in ${locale}[${key}]: ${value}`,
+      );
+    }
   }
 });

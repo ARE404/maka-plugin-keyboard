@@ -27,9 +27,19 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const makaCli = process.env.MAKA_CLI || 'maka';
 
+const packageJson = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const manifest = JSON.parse(readFileSync(join(root, 'maka.extension.json'), 'utf8'));
 assert.equal(manifest.schemaVersion, 1);
 assert.equal(manifest.id, 'maka.keyboard');
+assert.ok(
+  typeof packageJson.version === 'string' && packageJson.version.trim().length > 0,
+  'package.json must declare a non-empty version',
+);
+assert.equal(
+  manifest.version,
+  packageJson.version,
+  'maka.extension.json version must match package.json version for #7722 update detection',
+);
 assert.equal(manifest.icon, 'command');
 assert.equal(manifest.application.ui.module, 'ui.js');
 assert.deepEqual(manifest.application.ui.desktopCapabilities, ['keyMapping']);
@@ -59,6 +69,12 @@ for (const loc of expectedLocales) {
     `missing preferences title translation for ${loc}`,
   );
 }
+
+// Verify staged manifest exists and matches source manifest version (#7722).
+const stagedManifestPath = join(root, 'dist', 'stage', 'maka.extension.json');
+const stagedManifest = JSON.parse(readFileSync(stagedManifestPath, 'utf8'));
+assert.equal(stagedManifest.id, manifest.id, 'staged manifest id mismatch');
+assert.equal(stagedManifest.version, packageJson.version, 'staged manifest version mismatch');
 
 // Verify staged ui.js exists, parses cleanly, and has zero deprecated #7511 custom native components.
 const uiPath = join(root, 'dist', 'stage', 'ui.js');

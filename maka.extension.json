@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "maka.keyboard",
+  "version": "0.4.0",
   "displayName": "Keyboard Tools",
   "description": "Karabiner-style global keyboard remapping on macOS with Caps Lock Tap-Hold, Hyper key, left/right modifiers, and per-app rules.",
   "icon": "command",
@@ -67,27 +68,27 @@
     },
     "es": {
       "displayName": "Herramientas de teclado",
-      "description": "Reasignación global de teclado estilo Karabiner en macOS con Caps Lock Tap-Hold, tecla Hyper, modificadores izq./der. y reglas por aplicación."
+      "description": "Reasignación global de teclado estilo Karabiner en macOS con toque/mantener de Bloq Mayús, tecla Hyper, modificadores izq./der. y reglas por aplicación."
     },
     "fr": {
       "displayName": "Outils clavier",
-      "description": "Réaffectation globale du clavier style Karabiner sur macOS avec Verr. Maj Tap-Hold, touche Hyper, modificateurs gauche/droite et filtres par application."
+      "description": "Réaffectation globale du clavier style Karabiner sur macOS avec appui court/maintien de Verr. Maj, touche Hyper, modificateurs gauche/droite et filtres par application."
     },
     "de": {
       "displayName": "Tastaturwerkzeuge",
-      "description": "Globale Tastatur-Neubelegung im Karabiner-Stil für macOS mit Caps-Lock-Tap-Hold, Hyper-Taste, linken/rechten Sondertasten und App-Regeln."
+      "description": "Globale Tastatur-Neubelegung im Karabiner-Stil für macOS mit Tippen/Halten der Feststelltaste, Hyper-Taste, linken/rechten Sondertasten und App-Regeln."
     },
     "pt-BR": {
       "displayName": "Ferramentas de teclado",
-      "description": "Remapeamento global de teclado estilo Karabiner no macOS com Caps Lock Tap-Hold, tecla Hyper, modificadores esq./dir. e regras por aplicativo."
+      "description": "Remapeamento global de teclado estilo Karabiner no macOS com toque/segurar do Caps Lock, tecla Hyper, modificadores esq./dir. e regras por aplicativo."
     },
     "ru": {
       "displayName": "Инструменты клавиатуры",
-      "description": "Глобальное переназначение клавиш в стиле Karabiner для macOS: Caps Lock Tap-Hold, клавиша Hyper, левые/правые модификаторы и условия по приложениям."
+      "description": "Глобальное переназначение клавиш в стиле Karabiner для macOS: короткое нажатие/удержание Caps Lock, клавиша Hyper, левые/правые модификаторы и условия по приложениям."
     },
     "it": {
       "displayName": "Strumenti tastiera",
-      "description": "Riassegnazione globale della tastiera in stile Karabiner su macOS con Caps Lock Tap-Hold, tasto Hyper, modificatori sx/dx e regole per app."
+      "description": "Riassegnazione globale della tastiera in stile Karabiner su macOS con tocco/pressione di Bloc Maiusc, tasto Hyper, modificatori sx/dx e regole per app."
     }
   }
 }

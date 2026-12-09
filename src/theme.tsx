@@ -353,6 +353,7 @@ export function InlineCallout(props: {
   tone: 'info' | 'warning' | 'danger';
   message: string;
   actionLabel?: string;
+  actionDisabled?: boolean;
   onAction?: () => void;
   dismissLabel?: string;
   onDismiss?: () => void;
@@ -378,12 +379,13 @@ export function InlineCallout(props: {
         borderWidth: lineWidth(),
         borderColor: border(),
         flexDirection: 'row',
+        flexWrap: 'wrap',
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: 8,
       }}
     >
-      <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+      <View style={{ flex: 1, minWidth: 160, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
         <PanelIcon
           name={props.tone === 'danger' ? 'statusError' : 'info'}
           size={14}
@@ -406,6 +408,7 @@ export function InlineCallout(props: {
           <ActionButton
             label={props.actionLabel ?? ''}
             tone={props.tone === 'warning' ? 'primary' : 'default'}
+            disabled={props.actionDisabled}
             onPress={() => props.onAction?.()}
           />
         </If>
@@ -432,6 +435,7 @@ export function SectionCard(props: {
         <View
           style={{
             flexDirection: 'row',
+            flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 8,

@@ -26,6 +26,7 @@ import {
   DEFAULT_ALONE_TIMEOUT_MS,
   formatChord,
   formatRule,
+  formatRuleEquation,
   isCapsLockKey,
   isModifierKey,
   isRegularKey,
@@ -450,6 +451,85 @@ test('parseEquation & formatRule handle chords, F-keys, standalone modifiers, an
   const badFn = parseEquation('fn = esc');
   assert.equal(badFn.ok, false);
   if (!badFn.ok) assert.equal(badFn.reason, 'unsupportedKey');
+
+  // P1-6: Multi-word key names must not mis-split ("Left Ctrl" must NOT become Ctrl+Left)
+  const leftToRightCtrl = parseEquation('Left Ctrl = Right Ctrl');
+  assert.equal(leftToRightCtrl.ok, true);
+  if (leftToRightCtrl.ok) {
+    assert.deepEqual(leftToRightCtrl.rule, {
+      kind: 'modifier',
+      fromKey: KEY_LEFT_CONTROL,
+      toKey: KEY_RIGHT_CONTROL,
+    });
+  }
+
+  const pageUpEq = parseEquation('Ctrl+J = Page Up');
+  assert.equal(pageUpEq.ok, true);
+  if (pageUpEq.ok && pageUpEq.rule.kind === 'chord') {
+    assert.equal(pageUpEq.rule.fromKey, 0x26);
+    assert.equal(pageUpEq.rule.fromModifiers, MOD_CONTROL);
+    assert.equal(pageUpEq.rule.toKey, 0x74);
+  }
+
+  const fwdDelEq = parseEquation('Cmd+Fwd Del -> Page Down');
+  assert.equal(fwdDelEq.ok, true);
+  if (fwdDelEq.ok && fwdDelEq.rule.kind === 'chord') {
+    assert.equal(fwdDelEq.rule.fromKey, 0x75);
+    assert.equal(fwdDelEq.rule.fromModifiers, MOD_COMMAND);
+    assert.equal(fwdDelEq.rule.toKey, 0x79);
+  }
+
+  // formatRuleEquation strips app conditions and round-trips cleanly through parseEquation
+  const scopedChord: RuleSpec = {
+    kind: 'chord',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x74, // Page Up
+    toModifiers: 0,
+    frontmostApplicationIf: ['com.apple.Terminal'],
+  };
+  const eq1 = formatRuleEquation(scopedChord);
+  assert.equal(eq1, 'Ctrl+J = Page Up');
+  const reparsed1 = parseEquation(eq1);
+  assert.equal(reparsed1.ok, true);
+  if (reparsed1.ok && reparsed1.rule.kind === 'chord') {
+    assert.equal(reparsed1.rule.toKey, 0x74);
+  }
+
+  const scopedMod: RuleSpec = {
+    kind: 'modifier',
+    fromKey: KEY_CAPS_LOCK,
+    toKey: KEY_LEFT_CONTROL,
+    frontmostApplicationUnless: ['com.apple.dt.Xcode'],
+  };
+  const eq2 = formatRuleEquation(scopedMod);
+  assert.equal(eq2, 'Caps Lock = Left Ctrl');
+  const reparsed2 = parseEquation(eq2);
+  assert.equal(reparsed2.ok, true);
+  if (reparsed2.ok && reparsed2.rule.kind === 'modifier') {
+    assert.equal(reparsed2.rule.fromKey, KEY_CAPS_LOCK);
+    assert.equal(reparsed2.rule.toKey, KEY_LEFT_CONTROL);
+  }
+
+  // P1-5: Localized formatRule eliminates hardcoded English Tap/Hold/Only in/Except
+  const localizedTapHold = formatRule(
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeld: MOD_HYPER,
+      frontmostApplicationIf: ['com.apple.Terminal'],
+    },
+    'text',
+    {
+      tap: '轻按',
+      hold: '长按',
+      hyper: '超级键',
+      onlyIn: (apps) => '仅限 ' + apps,
+      exceptIn: (apps) => '排除 ' + apps,
+    },
+  );
+  assert.equal(localizedTapHold, 'Caps Lock → 轻按 Escape / 长按 超级键 [仅限 Terminal]');
 
   assert.equal(afterKeyword('remap ctrl+j = down', ['remap', '改键']), 'ctrl+j = down');
   assert.equal(afterKeyword('改键：capslock = lctrl', ['remap', '改键']), 'capslock = lctrl');

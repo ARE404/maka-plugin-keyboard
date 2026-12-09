@@ -45,6 +45,7 @@ import {
   formatAppConditionSummary,
   formatChord,
   formatRule,
+  formatRuleEquation,
   getKeySpec,
   INDEPENDENT_MODIFIER_KEYS,
   isPresetEnabled,
@@ -338,14 +339,18 @@ function buildRuleSpecFromDraft(
     };
   }
 
-  const trimmedTimeout = draft.aloneTimeoutText.trim();
-  const parsedTimeout = /^\d+$/.test(trimmedTimeout) ? Number(trimmedTimeout) : NaN;
-  if (
-    !Number.isInteger(parsedTimeout) ||
-    parsedTimeout < MIN_ALONE_TIMEOUT_MS ||
-    parsedTimeout > MAX_ALONE_TIMEOUT_MS
-  ) {
-    return { ok: false, error: 'invalidAloneTimeout' };
+  let parsedTimeout: number | undefined;
+  if (draft.hasTapAlone) {
+    const trimmedTimeout = draft.aloneTimeoutText.trim();
+    const candidate = /^\d+$/.test(trimmedTimeout) ? Number(trimmedTimeout) : NaN;
+    if (
+      !Number.isInteger(candidate) ||
+      candidate < MIN_ALONE_TIMEOUT_MS ||
+      candidate > MAX_ALONE_TIMEOUT_MS
+    ) {
+      return { ok: false, error: 'invalidAloneTimeout' };
+    }
+    parsedTimeout = candidate;
   }
 
   if (!draft.heldUseHyper && draft.heldKeys.length === 0) {
@@ -363,12 +368,12 @@ function buildRuleSpecFromDraft(
               draft.aloneModifiers > 0
                 ? { key: draft.aloneKey, modifiers: draft.aloneModifiers }
                 : { key: draft.aloneKey },
+            aloneTimeoutMs: parsedTimeout,
           }
         : {}),
       ...(draft.heldUseHyper
         ? { toWhileHeld: MOD_HYPER }
         : { toWhileHeldKeys: [...draft.heldKeys].sort((a, b) => a - b) }),
-      aloneTimeoutMs: parsedTimeout,
       ...cond,
     },
   };
@@ -442,9 +447,21 @@ function localizedRuleError(code: string): string {
       return tr('err.tooMany', { max: MAX_RULES });
     case 'empty':
       return tr('err.empty');
+    case 'hostUpgradeRequired':
+      return tr('err.hostUpgradeRequired');
     default:
       return code;
   }
+}
+
+function localizedFormatRule(rule: RuleSpec | StoredRule): string {
+  return formatRule(rule, 'text', {
+    tap: tr('fmt.tap'),
+    hold: tr('fmt.hold'),
+    hyper: tr('fmt.hyper'),
+    onlyIn: (apps) => tr('appScope.onlyIn', { apps }),
+    exceptIn: (apps) => tr('appScope.exceptIn', { apps }),
+  });
 }
 
 function ruleKindLabel(kind: RuleKind): string {
@@ -480,9 +497,7 @@ function statusBadgeMeta(state: ControllerState): {
       return {
         tone: 'warning',
         label: tr('Caps Lock mapping unavailable'),
-        description: state.mappingStatus.error
-          ? tr('status.hidMappingUnavailableDesc') + ' (' + state.mappingStatus.error + ')'
-          : tr('status.hidMappingUnavailableDesc'),
+        description: tr('status.hidMappingUnavailableDesc'),
       };
     case 'permissionRequired':
       return {
@@ -520,19 +535,24 @@ function statusBadgeMeta(state: ControllerState): {
 function KeyGridPicker(props: {
   title: string;
   keyCode: () => number;
+  syncNonce: () => number;
   allowModifiers: boolean;
   excludeCapsLock?: boolean;
   onSelect(nextKey: number): void;
 }) {
   const categories = props.allowModifiers ? ALL_CATEGORIES : REGULAR_CATEGORIES;
-  const initialCategory = (): KeyCategory => {
+  const derivedCategory = (): KeyCategory => {
     const spec = getKeySpec(props.keyCode());
     if (spec && (props.allowModifiers || spec.category !== 'modifiers')) {
       return spec.category;
     }
     return categories[0]!.id;
   };
-  const category = signal<KeyCategory>(initialCategory());
+  const pickedCategory = signal<{ readonly nonce: number; readonly value: KeyCategory } | null>(null);
+  const category = (): KeyCategory => {
+    const picked = pickedCategory();
+    return picked && picked.nonce === props.syncNonce() ? picked.value : derivedCategory();
+  };
   const currentLabel = () => getKeySpec(props.keyCode())?.label ?? '#' + String(props.keyCode());
 
   return (
@@ -581,7 +601,7 @@ function KeyGridPicker(props: {
             return (
               <BaseButton
                 selected={active()}
-                onPress={() => category.set(cat().id)}
+                onPress={() => pickedCategory.set({ nonce: props.syncNonce(), value: cat().id })}
                 style={{
                   height: 22,
                   paddingHorizontal: 8,
@@ -659,13 +679,18 @@ function ChordPicker(props: {
   title: string;
   keyCode: () => number;
   modifiers: () => number;
+  syncNonce: () => number;
   onChange(nextKey: number, nextModifiers: number): void;
 }) {
-  const initialCategory = (): KeyCategory => {
+  const derivedCategory = (): KeyCategory => {
     const found = getKeySpec(props.keyCode());
     return found && found.category !== 'modifiers' ? found.category : 'letters';
   };
-  const category = signal<KeyCategory>(initialCategory());
+  const pickedCategory = signal<{ readonly nonce: number; readonly value: KeyCategory } | null>(null);
+  const category = (): KeyCategory => {
+    const picked = pickedCategory();
+    return picked && picked.nonce === props.syncNonce() ? picked.value : derivedCategory();
+  };
 
   return (
     <View
@@ -733,7 +758,7 @@ function ChordPicker(props: {
             return (
               <BaseButton
                 selected={active()}
-                onPress={() => category.set(cat().id)}
+                onPress={() => pickedCategory.set({ nonce: props.syncNonce(), value: cat().id })}
                 style={{
                   height: 22,
                   paddingHorizontal: 8,
@@ -807,11 +832,12 @@ function ChordPicker(props: {
 function AppScopeEditor(props: {
   mode: () => AppScopeMode;
   bundleIds: () => readonly string[];
+  customInput: Signal<string>;
+  bundleError: Signal<string>;
   onChangeMode(next: AppScopeMode): void;
   onChangeBundleIds(next: readonly string[]): void;
 }) {
-  const customInput = signal('');
-  const bundleError = signal('');
+  const { customInput, bundleError } = props;
 
   const hasBundle = (id: string) =>
     props.bundleIds().some((entry) => entry.toLowerCase() === id.toLowerCase());
@@ -972,23 +998,33 @@ function KeyboardSettings(props: {
   controller: KeyboardController;
 }) {
   const editor = signal<EditorDraft | null>(null);
+  const editorSyncNonce = signal(0);
   const equationText = signal('');
   const editorError = signal('');
+  const customBundleInput = signal('');
+  const customBundleError = signal('');
   const feedback = signal('');
 
   const state = () => props.snapshot();
   const enabledCount = () => state().rules.filter((r) => r.enabled).length;
   const isRunning = () => isRunningMappingStatus(state().mappingStatus.status);
 
-  const openAdd = () => {
+  const resetEditorTransient = () => {
     editorError.set('');
+    customBundleInput.set('');
+    customBundleError.set('');
+    editorSyncNonce.set(editorSyncNonce() + 1);
+  };
+
+  const openAdd = () => {
+    resetEditorTransient();
     equationText.set('');
     editor.set(defaultEditorDraft());
   };
 
   const openEdit = (rule: StoredRule) => {
-    editorError.set('');
-    equationText.set(rule.kind === 'chord' ? formatRule(rule) : '');
+    resetEditorTransient();
+    equationText.set(formatRuleEquation(rule));
     editor.set(draftFromStoredRule(rule));
   };
 
@@ -1009,6 +1045,7 @@ function KeyboardSettings(props: {
     const current = editor();
     if (!current) return;
     editorError.set('');
+    editorSyncNonce.set(editorSyncNonce() + 1);
     if (parsed.rule.kind === 'modifier') {
       editor.set({
         ...current,
@@ -1033,7 +1070,7 @@ function KeyboardSettings(props: {
     if (!current) return '';
     const built = buildRuleSpecFromDraft(current);
     if (!built.ok) return '—';
-    return formatRule(built.spec);
+    return localizedFormatRule(built.spec);
   };
 
   const draftValidationError = (): string => {
@@ -1067,16 +1104,20 @@ function KeyboardSettings(props: {
     }
     const wasEdit = Boolean(current.id);
     editor.set(null);
-    editorError.set('');
+    resetEditorTransient();
     feedback.set(
       tr(wasEdit ? 'Rule saved: {rule}' : 'Rule added: {rule}', {
-        rule: formatRule(built.spec),
+        rule: localizedFormatRule(built.spec),
       }),
     );
   };
 
   const handleTogglePreset = async (preset: KeyPreset) => {
     const res = await props.controller.togglePreset(preset);
+    if (res.error) {
+      feedback.set('');
+      return;
+    }
     if (!res.active) {
       feedback.set(tr('preset.disabled'));
     } else if (res.disabledConflicts > 0) {
@@ -1132,7 +1173,7 @@ function KeyboardSettings(props: {
                 gap: 8,
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
                     fontSize: fontSizes.title,
@@ -1145,15 +1186,7 @@ function KeyboardSettings(props: {
                 <StatusPill tone={meta().tone} label={meta().label} />
               </View>
 
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <If when={state().needsReapply}>
-                  <ActionButton
-                    label={tr('Re-approve & Apply')}
-                    tone="primary"
-                    disabled={state().busy || enabledCount() === 0 || !state().supported}
-                    onPress={() => void props.controller.enableOrReapply()}
-                  />
-                </If>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                 <If when={isRunning() || state().leaseActive}>
                   <ActionButton
                     label={tr('Disable mapping')}
@@ -1166,7 +1199,12 @@ function KeyboardSettings(props: {
                   <ActionButton
                     label={tr('Enable mapping')}
                     tone="primary"
-                    disabled={state().busy || enabledCount() === 0 || !state().supported}
+                    disabled={
+                      !state().loaded ||
+                      state().busy ||
+                      enabledCount() === 0 ||
+                      !state().supported
+                    }
                     onPress={() => void props.controller.enableOrReapply()}
                   />
                 </If>
@@ -1188,6 +1226,9 @@ function KeyboardSettings(props: {
                 tone="warning"
                 message={tr('lease.needsReapply')}
                 actionLabel={tr('Re-approve & Apply')}
+                actionDisabled={
+                  !state().loaded || state().busy || enabledCount() === 0 || !state().supported
+                }
                 onAction={() => void props.controller.enableOrReapply()}
               />
             </If>
@@ -1260,12 +1301,13 @@ function KeyboardSettings(props: {
                           borderWidth: lineWidth(),
                           borderColor: active() ? C.accent : C.lineSoft,
                           flexDirection: 'row',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 8,
                         }}
                       >
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
                           <Text
                             style={{
                               fontSize: fontSizes.small,
@@ -1283,7 +1325,11 @@ function KeyboardSettings(props: {
                           accessibilityLabel={tr(preset().titleKey)}
                           checked={active()}
                           label={active() ? tr('On') : tr('Off')}
-                          disabled={state().busy || (!active() && state().rules.length >= MAX_RULES)}
+                          disabled={
+                            !state().loaded ||
+                            state().busy ||
+                            (!active() && state().rules.length >= MAX_RULES)
+                          }
                           onChange={() => void handleTogglePreset(preset())}
                         />
                       </View>
@@ -1315,12 +1361,13 @@ function KeyboardSettings(props: {
                           borderWidth: lineWidth(),
                           borderColor: active() ? C.accent : C.lineSoft,
                           flexDirection: 'row',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 8,
                         }}
                       >
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
                           <Text
                             style={{
                               fontSize: fontSizes.small,
@@ -1338,7 +1385,11 @@ function KeyboardSettings(props: {
                           accessibilityLabel={tr(preset().titleKey)}
                           checked={active()}
                           label={active() ? tr('On') : tr('Off')}
-                          disabled={state().busy || (!active() && state().rules.length >= MAX_RULES)}
+                          disabled={
+                            !state().loaded ||
+                            state().busy ||
+                            (!active() && state().rules.length >= MAX_RULES)
+                          }
                           onChange={() => void handleTogglePreset(preset())}
                         />
                       </View>
@@ -1356,7 +1407,12 @@ function KeyboardSettings(props: {
               <ActionButton
                 label={tr('Add rule')}
                 icon="plus"
-                disabled={state().busy || editor() !== null || state().rules.length >= MAX_RULES}
+                disabled={
+                  !state().loaded ||
+                  state().busy ||
+                  editor() !== null ||
+                  state().rules.length >= MAX_RULES
+                }
                 onPress={openAdd}
               />
             }
@@ -1432,6 +1488,7 @@ function KeyboardSettings(props: {
                     <KeyGridPicker
                       title={tr('Source key')}
                       keyCode={() => editor()!.tapHoldFromKey}
+                      syncNonce={() => editorSyncNonce()}
                       allowModifiers={true}
                       onSelect={(code) => {
                         const cur = editor();
@@ -1516,6 +1573,7 @@ function KeyboardSettings(props: {
                       <View
                         style={{
                           flexDirection: 'row',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 8,
@@ -1543,62 +1601,66 @@ function KeyboardSettings(props: {
                       </View>
 
                       <If when={editor()!.hasTapAlone}>
-                        <ChordPicker
-                          title={tr('Target key')}
-                          keyCode={() => editor()!.aloneKey}
-                          modifiers={() => editor()!.aloneModifiers}
-                          onChange={(aloneKey, aloneModifiers) => {
-                            const cur = editor();
-                            if (cur) editor.set({ ...cur, aloneKey, aloneModifiers });
-                            editorError.set('');
-                          }}
-                        />
-                      </If>
+                        <View style={{ gap: 8 }}>
+                          <ChordPicker
+                            title={tr('Target key')}
+                            keyCode={() => editor()!.aloneKey}
+                            modifiers={() => editor()!.aloneModifiers}
+                            syncNonce={() => editorSyncNonce()}
+                            onChange={(aloneKey, aloneModifiers) => {
+                              const cur = editor();
+                              if (cur) editor.set({ ...cur, aloneKey, aloneModifiers });
+                              editorError.set('');
+                            }}
+                          />
 
-                      <View style={{ gap: 5 }}>
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                          }}
-                        >
-                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                            {tr('Tap timeout (ms)')}
-                          </Text>
-                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                            {tr('tapTimeout.hint')}
-                          </Text>
-                        </View>
-                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                          <Each of={TIMEOUT_PRESETS} key={(ms: number) => String(ms)}>
-                            {(ms) => (
-                              <ToggleChip
-                                accessibilityLabel={String(ms()) + 'ms'}
-                                checked={editor()!.aloneTimeoutText.trim() === String(ms())}
-                                label={String(ms()) + 'ms'}
-                                onChange={() => {
-                                  const cur = editor();
-                                  if (cur) editor.set({ ...cur, aloneTimeoutText: String(ms()) });
-                                  editorError.set('');
-                                }}
-                              />
-                            )}
-                          </Each>
-                          <View style={{ width: 92 }}>
-                            <Input
-                              value={editor()!.aloneTimeoutText}
-                              placeholder="250"
-                              onChange={(val: string) => {
-                                const cur = editor();
-                                if (cur) editor.set({ ...cur, aloneTimeoutText: val });
-                                editorError.set('');
+                          <View style={{ gap: 5 }}>
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
                               }}
-                            />
+                            >
+                              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                                {tr('Tap timeout (ms)')}
+                              </Text>
+                              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                                {tr('tapTimeout.hint')}
+                              </Text>
+                            </View>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                              <Each of={TIMEOUT_PRESETS} key={(ms: number) => String(ms)}>
+                                {(ms) => (
+                                  <ToggleChip
+                                    accessibilityLabel={String(ms()) + 'ms'}
+                                    checked={editor()!.aloneTimeoutText.trim() === String(ms())}
+                                    label={String(ms()) + 'ms'}
+                                    onChange={() => {
+                                      const cur = editor();
+                                      if (cur) editor.set({ ...cur, aloneTimeoutText: String(ms()) });
+                                      editorError.set('');
+                                    }}
+                                  />
+                                )}
+                              </Each>
+                              <View style={{ width: 92 }}>
+                                <Input
+                                  value={editor()!.aloneTimeoutText}
+                                  placeholder="250"
+                                  onChange={(val: string) => {
+                                    const cur = editor();
+                                    if (cur) editor.set({ ...cur, aloneTimeoutText: val });
+                                    editorError.set('');
+                                  }}
+                                />
+                              </View>
+                            </View>
                           </View>
                         </View>
-                      </View>
+                      </If>
                     </View>
                   </View>
                 </If>
@@ -1669,6 +1731,7 @@ function KeyboardSettings(props: {
                     <KeyGridPicker
                       title={tr('Target key')}
                       keyCode={() => editor()!.modToKey}
+                      syncNonce={() => editorSyncNonce()}
                       allowModifiers={true}
                       excludeCapsLock={true}
                       onSelect={(code) => {
@@ -1705,6 +1768,7 @@ function KeyboardSettings(props: {
                       title={tr('From')}
                       keyCode={() => editor()!.fromKey}
                       modifiers={() => editor()!.fromModifiers}
+                      syncNonce={() => editorSyncNonce()}
                       onChange={(fromKey, fromModifiers) => {
                         const cur = editor();
                         if (cur) editor.set({ ...cur, fromKey, fromModifiers });
@@ -1716,6 +1780,7 @@ function KeyboardSettings(props: {
                       title={tr('To')}
                       keyCode={() => editor()!.toKey}
                       modifiers={() => editor()!.toModifiers}
+                      syncNonce={() => editorSyncNonce()}
                       onChange={(toKey, toModifiers) => {
                         const cur = editor();
                         if (cur) editor.set({ ...cur, toKey, toModifiers });
@@ -1728,6 +1793,8 @@ function KeyboardSettings(props: {
                 <AppScopeEditor
                   mode={() => editor()!.appScopeMode}
                   bundleIds={() => editor()!.appBundleIds}
+                  customInput={customBundleInput}
+                  bundleError={customBundleError}
                   onChangeMode={(appScopeMode) => {
                     const cur = editor();
                     if (cur) editor.set({ ...cur, appScopeMode });
@@ -1750,6 +1817,7 @@ function KeyboardSettings(props: {
                 <View
                   style={{
                     flexDirection: 'row',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
                     justifyContent: 'flex-end',
                     gap: 8,
@@ -1760,7 +1828,7 @@ function KeyboardSettings(props: {
                     tone="quiet"
                     onPress={() => {
                       editor.set(null);
-                      editorError.set('');
+                      resetEditorTransient();
                     }}
                   />
                   <ActionButton
@@ -1773,10 +1841,18 @@ function KeyboardSettings(props: {
               </View>
             </If>
 
-            <If when={state().rules.length === 0 && editor() === null}>
+            <If when={!state().loaded}>
+              <View style={{ paddingVertical: 8 }}>
+                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                  {tr('Loading saved rules…')}
+                </Text>
+              </View>
+            </If>
+
+            <If when={state().loaded && state().rules.length === 0 && editor() === null}>
               <View style={{ paddingVertical: 8, gap: 6 }}>
                 <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
-                  {tr('No rules yet. Add a rule or apply a preset below.')}
+                  {tr('No rules yet. Add a rule or turn on a quick preset above.')}
                 </Text>
                 <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
                   {tr('scope.note')}
@@ -1787,6 +1863,13 @@ function KeyboardSettings(props: {
             <Each of={state().rules} key={(r: StoredRule) => r.id}>
               {(rule) => {
                 const appSummary = () => ruleAppSummary(rule());
+                const formattedCore = () =>
+                  localizedFormatRule({
+                    ...rule(),
+                    frontmostApplicationIf: undefined,
+                    frontmostApplicationUnless: undefined,
+                  });
+                const formattedFull = () => localizedFormatRule(rule());
                 return (
                   <View
                     style={{
@@ -1797,13 +1880,14 @@ function KeyboardSettings(props: {
                       borderWidth: lineWidth(),
                       borderColor: rule().enabled ? C.line : C.lineSoft,
                       flexDirection: 'row',
+                      flexWrap: 'wrap',
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: 8,
                       opacity: rule().enabled ? 1 : 0.62,
                     }}
                   >
-                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <View style={{ flex: 1, minWidth: 180, gap: 3 }}>
                       <View
                         style={{
                           flexDirection: 'row',
@@ -1839,11 +1923,7 @@ function KeyboardSettings(props: {
                             color: C.text,
                           }}
                         >
-                          {formatRule({
-                            ...rule(),
-                            frontmostApplicationIf: undefined,
-                            frontmostApplicationUnless: undefined,
-                          })}
+                          {formattedCore()}
                         </Text>
                       </View>
                       <If when={Boolean(appSummary())}>
@@ -1855,7 +1935,7 @@ function KeyboardSettings(props: {
 
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                       <ToggleChip
-                        accessibilityLabel={(rule().enabled ? tr('Disable') : tr('Enable')) + ' ' + formatRule(rule())}
+                        accessibilityLabel={(rule().enabled ? tr('Disable') : tr('Enable')) + ' ' + formattedFull()}
                         checked={rule().enabled}
                         label={rule().enabled ? tr('Enabled') : tr('Disabled')}
                         disabled={state().busy}
@@ -1863,13 +1943,13 @@ function KeyboardSettings(props: {
                       />
                       <IconButton
                         icon="edit"
-                        label={tr('Edit') + ' · ' + formatRule(rule())}
+                        label={tr('Edit') + ' · ' + formattedFull()}
                         disabled={state().busy}
                         onPress={() => openEdit(rule())}
                       />
                       <IconButton
                         icon="trash"
-                        label={tr('Delete') + ' · ' + formatRule(rule())}
+                        label={tr('Delete') + ' · ' + formattedFull()}
                         disabled={state().busy}
                         onPress={() => void props.controller.removeRule(rule().id)}
                       />
@@ -1938,7 +2018,7 @@ function KeyboardLauncherTool(props: {
           },
         ];
       }
-      const formatted = formatRule(parsed.rule);
+      const formatted = localizedFormatRule(parsed.rule);
       return [
         {
           id: 'add-equation',

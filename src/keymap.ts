@@ -485,8 +485,17 @@ const KEY_BY_CODE = new Map<number, SupportedKeySpec>(
 
 const KEY_BY_ALIAS = new Map<string, SupportedKeySpec>();
 for (const spec of SUPPORTED_KEYS) {
+  const registerAlias = (raw: string) => {
+    const normalized = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (normalized) KEY_BY_ALIAS.set(normalized, spec);
+  };
+  registerAlias(spec.label);
+  registerAlias(spec.id);
   for (const alias of spec.aliases) {
-    KEY_BY_ALIAS.set(alias, spec);
+    registerAlias(alias);
+    if (alias.includes('_') || alias.includes('-')) {
+      registerAlias(alias.replace(/[_-]+/g, ' '));
+    }
   }
 }
 
@@ -857,9 +866,21 @@ export function formatAppConditionSummary(
   return parts.join(' · ');
 }
 
-export function formatModifierMask(mask: number, style: 'text' | 'symbols' = 'text'): string {
+export interface RuleFormatLabels {
+  readonly tap?: string;
+  readonly hold?: string;
+  readonly hyper?: string;
+  readonly onlyIn?: (apps: string) => string;
+  readonly exceptIn?: (apps: string) => string;
+}
+
+export function formatModifierMask(
+  mask: number,
+  style: 'text' | 'symbols' = 'text',
+  hyperLabel?: string,
+): string {
   if (mask === MOD_HYPER) {
-    return style === 'symbols' ? '⌃⌥⇧⌘' : 'Hyper (Ctrl+Option+Shift+Cmd)';
+    return style === 'symbols' ? '⌃⌥⇧⌘' : (hyperLabel ?? 'Hyper (Ctrl+Option+Shift+Cmd)');
   }
   const parts: string[] = [];
   if (mask & MOD_CONTROL) parts.push(style === 'symbols' ? '⌃' : 'Ctrl');
@@ -898,7 +919,11 @@ export function formatChord(
   return parts.join('+');
 }
 
-export function formatRule(input: RuleInput, style: 'text' | 'symbols' = 'text'): string {
+export function formatRule(
+  input: RuleInput,
+  style: 'text' | 'symbols' = 'text',
+  labels?: RuleFormatLabels,
+): string {
   const rule = normalizeRuleInput(input);
   let core: string;
   if (rule.kind === 'chord') {
@@ -915,14 +940,33 @@ export function formatRule(input: RuleInput, style: 'text' | 'symbols' = 'text')
     const heldLabel =
       rule.toWhileHeldKeys && rule.toWhileHeldKeys.length > 0
         ? formatHeldKeys(rule.toWhileHeldKeys, style)
-        : formatModifierMask(rule.toWhileHeld ?? 0, style);
+        : formatModifierMask(rule.toWhileHeld ?? 0, style, labels?.hyper);
+    const tapWord = labels?.tap ?? 'Tap';
+    const holdWord = labels?.hold ?? 'Hold';
     const tapPart = rule.toIfAlone
-      ? `Tap ${formatChord(rule.toIfAlone.key, rule.toIfAlone.modifiers ?? 0, style)} / `
+      ? `${tapWord} ${formatChord(rule.toIfAlone.key, rule.toIfAlone.modifiers ?? 0, style)} / `
       : '';
-    core = `${fromLabel} → ${tapPart}Hold ${heldLabel}`;
+    core = `${fromLabel} → ${tapPart}${holdWord} ${heldLabel}`;
   }
-  const appSummary = formatAppConditionSummary(rule);
+  const appSummary = formatAppConditionSummary(rule, labels);
   return appSummary ? `${core} [${appSummary}]` : core;
+}
+
+/**
+ * Formats a chord or standalone modifier rule into a round-trippable equation string
+ * stripped of app conditions (e.g. "Ctrl+J = PageUp" or "Caps Lock = Left Ctrl").
+ */
+export function formatRuleEquation(input: RuleInput): string {
+  const rule = normalizeRuleInput(input);
+  if (rule.kind === 'chord') {
+    return `${formatChord(rule.fromKey, rule.fromModifiers, 'text')} = ${formatChord(rule.toKey, rule.toModifiers, 'text')}`;
+  }
+  if (rule.kind === 'modifier') {
+    const fromLabel = getKeySpec(rule.fromKey)?.label ?? `#${rule.fromKey}`;
+    const toLabel = getKeySpec(rule.toKey)?.label ?? `#${rule.toKey}`;
+    return `${fromLabel} = ${toLabel}`;
+  }
+  return '';
 }
 
 function compileHeldSides(
@@ -1215,37 +1259,70 @@ function parseChordString(
 ):
   | { readonly ok: true; readonly key: number; readonly modifiers: number }
   | ParsedEquationError {
-  const cleaned = raw.trim();
+  const cleaned = raw.trim().replace(/\s+/g, ' ');
   if (!cleaned) return { ok: false, reason: 'missingKey' };
-  const tokens = cleaned
-    .split(/[+\s]+/)
-    .map((t) => t.trim().toLowerCase())
-    .filter(Boolean);
-  if (tokens.length === 0) return { ok: false, reason: 'missingKey' };
 
-  let modifiers = 0;
-  let key: number | null = null;
-  for (const token of tokens) {
-    const mod = MODIFIER_ALIASES[token];
-    if (mod !== undefined) {
-      modifiers |= mod;
-      continue;
+  // Prefer '+'-delimited segments so multi-word key names ("Page Up", "Fwd Del", "Left Ctrl") stay intact.
+  if (cleaned.includes('+')) {
+    const segments = cleaned.split('+').map((s) => s.trim().toLowerCase());
+    if (segments.some((s) => !s)) {
+      return { ok: false, reason: 'format' };
     }
-    if (KNOWN_UNSUPPORTED_KEYS.has(token)) {
-      return { ok: false, reason: 'unsupportedKey', token };
-    }
-    const spec = KEY_BY_ALIAS.get(token);
-    if (spec !== undefined) {
-      if (key !== null) {
-        return { ok: false, reason: 'format', token };
+    let modifiers = 0;
+    let key: number | null = null;
+    for (const seg of segments) {
+      const mod = MODIFIER_ALIASES[seg];
+      if (mod !== undefined) {
+        modifiers |= mod;
+        continue;
       }
-      key = spec.code;
-      continue;
+      if (KNOWN_UNSUPPORTED_KEYS.has(seg)) {
+        return { ok: false, reason: 'unsupportedKey', token: seg };
+      }
+      const spec = KEY_BY_ALIAS.get(seg);
+      if (spec !== undefined) {
+        if (key !== null) {
+          return { ok: false, reason: 'format', token: seg };
+        }
+        key = spec.code;
+        continue;
+      }
+      return { ok: false, reason: 'unknownToken', token: seg };
     }
-    return { ok: false, reason: 'unknownToken', token };
+    if (key === null) return { ok: false, reason: 'missingKey' };
+    return { ok: true, key, modifiers };
   }
-  if (key === null) return { ok: false, reason: 'missingKey' };
-  return { ok: true, key, modifiers };
+
+  // Without '+': match whole multi-word key names first so "Left Ctrl" never splits into Ctrl+Left.
+  const wholeLower = cleaned.toLowerCase();
+  if (KNOWN_UNSUPPORTED_KEYS.has(wholeLower)) {
+    return { ok: false, reason: 'unsupportedKey', token: wholeLower };
+  }
+  const wholeSpec = KEY_BY_ALIAS.get(wholeLower);
+  if (wholeSpec !== undefined) {
+    return { ok: true, key: wholeSpec.code, modifiers: 0 };
+  }
+
+  // Fallback for space-separated chords like "ctrl shift j" or "ctrl page up".
+  const words = wholeLower.split(' ').filter(Boolean);
+  let modifiers = 0;
+  let idx = 0;
+  while (idx < words.length) {
+    const mod = MODIFIER_ALIASES[words[idx]!];
+    if (mod === undefined) break;
+    modifiers |= mod;
+    idx += 1;
+  }
+  if (idx >= words.length) return { ok: false, reason: 'missingKey' };
+  const remainder = words.slice(idx).join(' ');
+  if (KNOWN_UNSUPPORTED_KEYS.has(remainder)) {
+    return { ok: false, reason: 'unsupportedKey', token: remainder };
+  }
+  const remainderSpec = KEY_BY_ALIAS.get(remainder);
+  if (remainderSpec !== undefined) {
+    return { ok: true, key: remainderSpec.code, modifiers };
+  }
+  return { ok: false, reason: 'unknownToken', token: remainder };
 }
 
 export function parseEquation(raw: string): ParsedEquationResult | ParsedEquationError {

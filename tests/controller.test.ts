@@ -39,11 +39,12 @@ import {
   KEY_PRESETS,
   KEY_RIGHT_COMMAND,
   KEY_RIGHT_OPTION,
+  MAX_RULES,
   MOD_CONTROL,
   MOD_HYPER,
 } from '../src/keymap.ts';
 
-function createMocks(initialRaw?: string) {
+function createMocks(initialRaw?: string, opts?: { readonly loadDelayMs?: number }) {
   const store = new Map<string, string>();
   if (initialRaw !== undefined) {
     store.set('test.rules', initialRaw);
@@ -57,6 +58,7 @@ function createMocks(initialRaw?: string) {
   let activeLease: DesktopLease | null = null;
   let nextRequestResult: DesktopLeaseRequestResult | null = null;
   let nextApplyStatus: KeyMappingStatus | null = null;
+  let nextApplyError: Error | null = null;
   let currentStatus: KeyMappingStatus = {
     supported: true,
     status: 'inactive',
@@ -71,6 +73,9 @@ function createMocks(initialRaw?: string) {
 
   const storage: StorageLike = {
     async getItem(key) {
+      if (opts?.loadDelayMs) {
+        await new Promise((r) => setTimeout(r, opts.loadDelayMs));
+      }
       return store.get(key) ?? null;
     },
     async setItem(key, value) {
@@ -137,6 +142,11 @@ function createMocks(initialRaw?: string) {
   const keyMapping: KeyMappingApi = {
     async apply(req) {
       applyCalls.push(req);
+      if (nextApplyError) {
+        const err = nextApplyError;
+        nextApplyError = null;
+        throw err;
+      }
       const total =
         (req.rules?.length ?? 0) +
         (req.modifierRemaps?.length ?? 0) +
@@ -224,6 +234,12 @@ function createMocks(initialRaw?: string) {
     },
     setCurrentStatus: (s: KeyMappingStatus) => {
       currentStatus = s;
+    },
+    setNextApplyError: (err: Error) => {
+      nextApplyError = err;
+    },
+    setActiveLease: (lease: DesktopLease | null) => {
+      activeLease = lease;
     },
     emitRevoked,
   };
@@ -506,6 +522,207 @@ test('removing the last enabled rule while active automatically deactivates and 
   assert.equal(m.revokeCalls.length, 1);
   assert.equal(m.controller.getState().leaseActive, false);
   assert.equal(m.controller.getState().mappingStatus.status, 'inactive');
+
+  m.controller.dispose();
+});
+
+test('P0-2a: legacy v1 host silently dropping v2 rules triggers deactivate + revoke + hostUpgradeRequired', async () => {
+  const m = createMocks();
+  m.controller.start();
+  await m.controller.addRule({
+    kind: 'chord',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x7d,
+    toModifiers: 0,
+  });
+  await m.controller.addRule({
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeldKeys: [KEY_LEFT_CONTROL],
+  });
+
+  // Legacy #7673 host ignores tapHoldRules and reports only ruleCount: 1
+  m.setNextApplyStatus({
+    supported: true,
+    status: 'active',
+    ruleCount: 1,
+    activeLeaseId: 'lease-1',
+  });
+  const ok = await m.controller.enableOrReapply();
+  assert.equal(ok, false);
+  assert.equal(m.getDeactivateCalls(), 1);
+  assert.equal(m.revokeCalls.length, 1);
+  assert.equal(m.revokeCalls[0], 'lease-1');
+  assert.equal(m.controller.getState().leaseActive, false);
+  assert.equal(m.controller.getState().mappingStatus.status, 'inactive');
+  assert.equal(m.controller.getState().error, 'hostUpgradeRequired');
+
+  m.controller.dispose();
+});
+
+test('P0-2b: legacy v1 host rejecting v2 payload revokes newly granted lease and maps to hostUpgradeRequired', async () => {
+  const m = createMocks();
+  m.controller.start();
+  await m.controller.addRule({
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeld: MOD_HYPER,
+  });
+
+  m.setNextApplyError(new Error("invalid desktopKeyMapping.apply payload: missing field 'rules'"));
+  const ok = await m.controller.enableOrReapply();
+  assert.equal(ok, false);
+  assert.equal(m.revokeCalls.length, 1);
+  assert.equal(m.revokeCalls[0], 'lease-1');
+  assert.equal(m.controller.getState().leaseActive, false);
+  assert.equal(m.controller.getState().leaseId, null);
+  assert.equal(m.controller.getState().error, 'hostUpgradeRequired');
+
+  m.controller.dispose();
+});
+
+test('P1-3: write before delayed storage load finishes waits and preserves existing v0.3.0 rules', async () => {
+  const existingV2 = JSON.stringify({
+    version: 2,
+    rules: [
+      { id: 'old-1', fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: 0x35, toModifiers: 0, enabled: true },
+    ],
+  });
+  const m = createMocks(existingV2, { loadDelayMs: 25 });
+  m.controller.start();
+  assert.equal(m.controller.getState().loaded, false);
+
+  // Immediately write while initial storage read is still in flight
+  const res = await m.controller.addRule({
+    kind: 'modifier',
+    fromKey: KEY_RIGHT_COMMAND,
+    toKey: KEY_RIGHT_OPTION,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(m.controller.getState().loaded, true);
+  assert.equal(m.controller.getState().rules.length, 2);
+  assert.equal(m.controller.getState().rules[0]!.id, 'old-1');
+  assert.equal(m.controller.getState().rules[1]!.kind, 'modifier');
+
+  m.controller.dispose();
+});
+
+test('P1-4: togglePreset atomically rejects MAX_RULES overflow and wakes only one disabled duplicate', async () => {
+  // Part A: atomic overflow reject at 62 rules when toggling 4-rule vim-arrows preset
+  const existing62: Array<Record<string, unknown>> = [];
+  // Include 1 rule conflicting with Ctrl+H so we verify it is NOT paused on atomic rejection
+  existing62.push({
+    id: 'conflict-h',
+    kind: 'chord',
+    fromKey: 0x04,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x33,
+    toModifiers: 0,
+    enabled: true,
+  });
+  for (const key of [0x00, 0x08, 0x09, 0x35]) {
+    for (let mods = 0; mods < 16; mods++) {
+      if (existing62.length >= MAX_RULES - 2) break;
+      existing62.push({
+        id: 'fill-' + key + '-' + mods,
+        kind: 'chord',
+        fromKey: key,
+        fromModifiers: mods,
+        toKey: 0x00,
+        toModifiers: (mods + 1) % 16,
+        enabled: true,
+      });
+    }
+  }
+  assert.equal(existing62.length, MAX_RULES - 2);
+  const m1 = createMocks(JSON.stringify({ version: 3, rules: existing62 }));
+  m1.controller.start();
+  const vimPreset = KEY_PRESETS.find((p) => p.id === 'vim-arrows')!;
+  const overflowRes = await m1.controller.togglePreset(vimPreset);
+  assert.equal(overflowRes.error, 'tooMany');
+  assert.equal(overflowRes.active, false);
+  assert.equal(overflowRes.added, 0);
+  assert.equal(overflowRes.disabledConflicts, 0);
+  assert.equal(m1.controller.getState().rules.length, MAX_RULES - 2);
+  assert.equal(m1.controller.getState().rules[0]!.enabled, true);
+  assert.equal(m1.controller.getState().error, 'tooMany');
+  m1.controller.dispose();
+
+  // Part B: two identical disabled copies -> togglePreset wakes only the first
+  const dupDisabled = JSON.stringify({
+    version: 3,
+    rules: [
+      {
+        id: 'caps-copy-1',
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeldKeys: [KEY_LEFT_CONTROL],
+        aloneTimeoutMs: 250,
+        enabled: false,
+      },
+      {
+        id: 'caps-copy-2',
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeldKeys: [KEY_LEFT_CONTROL],
+        aloneTimeoutMs: 250,
+        enabled: false,
+      },
+    ],
+  });
+  const m2 = createMocks(dupDisabled);
+  m2.controller.start();
+  const escCtrl = KEY_PRESETS.find((p) => p.id === 'capslock-esc-ctrl')!;
+  const wakeRes = await m2.controller.togglePreset(escCtrl);
+  assert.equal(wakeRes.active, true);
+  assert.equal(wakeRes.error, undefined);
+  const enabledRules = m2.controller.getState().rules.filter((r) => r.enabled);
+  assert.equal(enabledRules.length, 1);
+  assert.equal(enabledRules[0]!.id, 'caps-copy-1');
+  assert.equal(await m2.controller.enableOrReapply(), true);
+  m2.controller.dispose();
+});
+
+test('P1-5 & P2-2: compile error stores localizable error code and external lease replacement clears needsReapply', async () => {
+  const m = createMocks();
+  m.controller.start();
+
+  // Empty active rules -> stores code 'empty', not raw English sentence
+  assert.equal(await m.controller.enableOrReapply(), false);
+  assert.equal(m.controller.getState().error, 'empty');
+
+  await m.controller.addRule({ fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 });
+  assert.equal(await m.controller.enableOrReapply(), true);
+
+  // Add second rule -> locally flags needsReapply
+  await m.controller.addRule({ fromKey: 0x28, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 });
+  assert.equal(m.controller.getState().needsReapply, true);
+  const updatedDigest = m.controller.getState().currentScopeDigest!;
+
+  // Another window approves a fresh lease for the updated scopeDigest
+  m.setActiveLease({
+    leaseId: 'lease-external-99',
+    capability: 'keyMapping',
+    summary: 'External approval',
+    details: [],
+    scopeDigest: updatedDigest,
+    grantedAtMs: Date.now(),
+  });
+  m.setCurrentStatus({
+    supported: true,
+    status: 'active',
+    ruleCount: 2,
+    activeLeaseId: 'lease-external-99',
+  });
+  await m.controller.refreshStatus();
+  assert.equal(m.controller.getState().leaseId, 'lease-external-99');
+  assert.equal(m.controller.getState().appliedScopeDigest, updatedDigest);
+  assert.equal(m.controller.getState().needsReapply, false);
 
   m.controller.dispose();
 });

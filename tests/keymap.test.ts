@@ -21,24 +21,40 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   afterKeyword,
+  COMMON_APP_BUNDLES,
   compileActiveRules,
+  DEFAULT_ALONE_TIMEOUT_MS,
   formatChord,
   formatRule,
+  isCapsLockKey,
+  isModifierKey,
+  isRegularKey,
   isSupportedKey,
+  isValidBundleId,
+  KEY_CAPS_LOCK,
+  KEY_ESCAPE,
+  KEY_LEFT_CONTROL,
+  KEY_LEFT_OPTION,
   KEY_PRESETS,
+  KEY_RIGHT_COMMAND,
+  KEY_RIGHT_CONTROL,
+  KEY_RIGHT_OPTION,
+  MAX_APP_CONDITIONS_PER_RULE,
   MAX_RULES,
   MOD_COMMAND,
   MOD_CONTROL,
+  MOD_HYPER,
   MOD_OPTION,
   MOD_SHIFT,
   parseEquation,
   parseStoredState,
   SUPPORTED_KEYS,
   type KeyMappingRule,
+  type RuleSpec,
 } from '../src/keymap.ts';
 
-// Exact match of products/maka/desktop-shell/src/key_mapping.rs::is_supported_key
-function rustIsSupportedKey(key: number): boolean {
+// Exact match of products/maka/desktop-shell/src/key_mapping.rs::is_supported_key (#7724)
+function rustIsSupportedKeyV2(key: number): boolean {
   return (
     (key >= 0x00 && key <= 0x09) ||
     (key >= 0x0b && key <= 0x17) ||
@@ -51,67 +67,233 @@ function rustIsSupportedKey(key: number): boolean {
     (key >= 0x30 && key <= 0x31) ||
     key === 0x33 ||
     key === 0x35 ||
-    (key >= 0x7b && key <= 0x7e)
+    (key >= 0x36 && key <= 0x3e) ||
+    (key >= 0x60 && key <= 0x65) ||
+    key === 0x67 ||
+    key === 0x6d ||
+    key === 0x6f ||
+    (key >= 0x73 && key <= 0x7e)
   );
 }
 
-test('SUPPORTED_KEYS matches #7673 Rust is_supported_key bit-for-bit across 0..255', () => {
-  assert.equal(SUPPORTED_KEYS.length, 45);
+test('SUPPORTED_KEYS matches #7724 Rust is_supported_key bit-for-bit across 0..255', () => {
+  assert.equal(SUPPORTED_KEYS.length, 71);
   const codes = new Set(SUPPORTED_KEYS.map((k) => k.code));
-  assert.equal(codes.size, 45);
+  assert.equal(codes.size, 71);
 
   for (let code = 0; code < 256; code++) {
     assert.equal(
       isSupportedKey(code),
-      rustIsSupportedKey(code),
-      `mismatch at virtual key code 0x${code.toString(16)}`,
+      rustIsSupportedKeyV2(code),
+      'mismatch at virtual key code 0x' + code.toString(16),
     );
   }
 
-  // Explicitly assert CapsLock (0x39), modifier keys, punctuation, and F-keys are excluded
-  for (const forbidden of [0x39, 0x37, 0x38, 0x3a, 0x3b, 0x18, 0x1b, 0x21, 0x29, 0x7a]) {
+  // Verify key classification helpers
+  assert.equal(isCapsLockKey(KEY_CAPS_LOCK), true);
+  assert.equal(isModifierKey(KEY_CAPS_LOCK), false);
+  assert.equal(isRegularKey(KEY_CAPS_LOCK), false);
+  assert.equal(isModifierKey(KEY_LEFT_CONTROL), true);
+  assert.equal(isModifierKey(KEY_RIGHT_CONTROL), true);
+  assert.equal(isModifierKey(KEY_RIGHT_COMMAND), true);
+  assert.equal(isRegularKey(KEY_ESCAPE), true);
+  assert.equal(isRegularKey(0x7a), true); // F1
+  assert.equal(isRegularKey(0x73), true); // Home
+  // Reserved F20 (0x5a) and media/punctuation keys remain excluded
+  for (const forbidden of [0x5a, 0x48, 0x18, 0x1b, 0x21, 0x29]) {
     assert.equal(isSupportedKey(forbidden), false);
   }
 });
 
-test('compileActiveRules enforces #7673 CompiledRuleSet invariants', () => {
+test('compileActiveRules compiles CapsLock tap-hold (Left Ctrl & Hyper) and side-specific modifiers', () => {
+  const capsCtrl: RuleSpec = {
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeldKeys: [KEY_LEFT_CONTROL],
+    aloneTimeoutMs: DEFAULT_ALONE_TIMEOUT_MS,
+  };
+  const res1 = compileActiveRules([capsCtrl]);
+  assert.equal(res1.ok, true);
+  if (res1.ok) {
+    assert.equal(res1.totalCount, 1);
+    assert.equal(res1.rules.length, 0);
+    assert.equal(res1.modifierRemaps.length, 0);
+    assert.deepEqual(res1.tapHoldRules, [
+      {
+        fromKey: 57,
+        toIfAlone: { key: 53 },
+        toWhileHeldKeys: [59],
+        aloneTimeoutMs: 250,
+      },
+    ]);
+    // Ensure zero extra fields that would fail Rust deny_unknown_fields
+    assert.equal('kind' in res1.tapHoldRules[0]!, false);
+    assert.equal('frontmostApplicationIf' in res1.tapHoldRules[0]!, false);
+  }
+
+  const capsHyper: RuleSpec = {
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeld: MOD_HYPER,
+    aloneTimeoutMs: 300,
+  };
+  const res2 = compileActiveRules([capsHyper]);
+  assert.equal(res2.ok, true);
+  if (res2.ok) {
+    assert.deepEqual(res2.tapHoldRules, [
+      {
+        fromKey: 57,
+        toIfAlone: { key: 53 },
+        toWhileHeld: 15,
+        aloneTimeoutMs: 300,
+      },
+    ]);
+  }
+
+  // Side-specific right modifiers + standalone modifier remap
+  const sideCombo: RuleSpec[] = [
+    {
+      kind: 'tapHold',
+      fromKey: 0x31, // Space
+      toIfAlone: { key: 0x31 },
+      toWhileHeldKeys: [KEY_RIGHT_CONTROL, KEY_RIGHT_OPTION],
+      aloneTimeoutMs: 200,
+    },
+    {
+      kind: 'modifier',
+      fromKey: KEY_RIGHT_COMMAND,
+      toKey: KEY_RIGHT_OPTION,
+    },
+  ];
+  const res3 = compileActiveRules(sideCombo);
+  assert.equal(res3.ok, true);
+  if (res3.ok) {
+    assert.equal(res3.totalCount, 2);
+    assert.deepEqual(res3.tapHoldRules[0]!.toWhileHeldKeys, [61, 62]);
+    assert.deepEqual(res3.modifierRemaps, [{ fromKey: 54, toKey: 61 }]);
+  }
+});
+
+test('compileActiveRules enforces #7724 invariants across chord, modifier, tapHold, and cross-table conflicts', () => {
   assert.equal(compileActiveRules([]).ok, false);
 
-  const valid: KeyMappingRule = {
-    fromKey: 0x26, // J
-    fromModifiers: MOD_CONTROL,
-    toKey: 0x7d, // Down
-    toModifiers: 0,
-  };
-  assert.equal(compileActiveRules([valid]).ok, true);
-
-  // Unsupported fromKey (CapsLock 0x39)
-  const capsRes = compileActiveRules([{ fromKey: 0x39, fromModifiers: 0, toKey: 0x35, toModifiers: 0 }]);
-  assert.equal(capsRes.ok, false);
-  if (!capsRes.ok) assert.equal(capsRes.code, 'unsupportedFromKey');
-
-  // Unsupported toKey (Control 0x3b)
-  const ctrlRes = compileActiveRules([{ fromKey: 0x35, fromModifiers: 0, toKey: 0x3b, toModifiers: 0 }]);
-  assert.equal(ctrlRes.ok, false);
-  if (!ctrlRes.ok) assert.equal(ctrlRes.code, 'unsupportedToKey');
-
-  // Modifier range 0..15
-  const modRes = compileActiveRules([{ fromKey: 0x00, fromModifiers: 16, toKey: 0x01, toModifiers: 0 }]);
-  assert.equal(modRes.ok, false);
-  if (!modRes.ok) assert.equal(modRes.code, 'invalidFromModifiers');
-
-  // Self-loop rejected
-  const selfRes = compileActiveRules([{ fromKey: 0x00, fromModifiers: MOD_CONTROL, toKey: 0x00, toModifiers: MOD_CONTROL }]);
-  assert.equal(selfRes.ok, false);
-  if (!selfRes.ok) assert.equal(selfRes.code, 'selfLoop');
-
-  // Duplicate source chord rejected
-  const dupRes = compileActiveRules([
-    { fromKey: 0x00, fromModifiers: MOD_OPTION, toKey: 0x08, toModifiers: MOD_COMMAND },
-    { fromKey: 0x00, fromModifiers: MOD_OPTION, toKey: 0x09, toModifiers: MOD_COMMAND },
+  // Modifier keys and CapsLock rejected in chord rules
+  const capsInChord = compileActiveRules([
+    { kind: 'chord', fromKey: KEY_CAPS_LOCK, fromModifiers: 0, toKey: KEY_ESCAPE, toModifiers: 0 },
   ]);
-  assert.equal(dupRes.ok, false);
-  if (!dupRes.ok) assert.equal(dupRes.code, 'duplicateChord');
+  assert.equal(capsInChord.ok, false);
+  if (!capsInChord.ok) assert.equal(capsInChord.code, 'modifierKeyInChord');
+
+  const ctrlToChord = compileActiveRules([
+    { kind: 'chord', fromKey: KEY_ESCAPE, fromModifiers: 0, toKey: KEY_LEFT_CONTROL, toModifiers: 0 },
+  ]);
+  assert.equal(ctrlToChord.ok, false);
+  if (!ctrlToChord.ok) assert.equal(ctrlToChord.code, 'modifierKeyInChord');
+
+  // Standalone modifier validation
+  const regInMod = compileActiveRules([{ kind: 'modifier', fromKey: 0x00, toKey: KEY_ESCAPE }]);
+  assert.equal(regInMod.ok, false);
+  if (!regInMod.ok) assert.equal(regInMod.code, 'invalidModifierFromKey');
+
+  const capsTarget = compileActiveRules([
+    { kind: 'modifier', fromKey: KEY_LEFT_CONTROL, toKey: KEY_CAPS_LOCK },
+  ]);
+  assert.equal(capsTarget.ok, false);
+  if (!capsTarget.ok) assert.equal(capsTarget.code, 'capsLockAsTarget');
+
+  const modSelfLoop = compileActiveRules([
+    { kind: 'modifier', fromKey: KEY_RIGHT_OPTION, toKey: KEY_RIGHT_OPTION },
+  ]);
+  assert.equal(modSelfLoop.ok, false);
+  if (!modSelfLoop.ok) assert.equal(modSelfLoop.code, 'selfLoop');
+
+  // Tap-Hold validation: mutual exclusion, duplicate held keys, timeout range, self-loop without toIfAlone
+  const bothHeld = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeld: MOD_CONTROL,
+      toWhileHeldKeys: [KEY_LEFT_CONTROL],
+    },
+  ]);
+  assert.equal(bothHeld.ok, false);
+  if (!bothHeld.ok) assert.equal(bothHeld.code, 'invalidHeldModifiers');
+
+  const dupHeldKey = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeldKeys: [KEY_LEFT_CONTROL, KEY_LEFT_CONTROL],
+    },
+  ]);
+  assert.equal(dupHeldKey.ok, false);
+  if (!dupHeldKey.ok) assert.equal(dupHeldKey.code, 'duplicateHeldKey');
+
+  const badTimeoutLow = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeldKeys: [KEY_LEFT_CONTROL],
+      aloneTimeoutMs: 49,
+    },
+  ]);
+  assert.equal(badTimeoutLow.ok, false);
+  if (!badTimeoutLow.ok) assert.equal(badTimeoutLow.code, 'invalidAloneTimeout');
+
+  const badTimeoutHigh = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeldKeys: [KEY_LEFT_CONTROL],
+      aloneTimeoutMs: 2001,
+    },
+  ]);
+  assert.equal(badTimeoutHigh.ok, false);
+  if (!badTimeoutHigh.ok) assert.equal(badTimeoutHigh.code, 'invalidAloneTimeout');
+
+  const badAloneKey = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_LEFT_CONTROL },
+      toWhileHeldKeys: [KEY_LEFT_OPTION],
+    },
+  ]);
+  assert.equal(badAloneKey.ok, false);
+  if (!badAloneKey.ok) assert.equal(badAloneKey.code, 'invalidAloneKey');
+
+  // Self-loop tap-hold without toIfAlone (Left Control held -> Left Control only)
+  const selfTapHold = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_LEFT_CONTROL,
+      toWhileHeldKeys: [KEY_LEFT_CONTROL],
+    },
+  ]);
+  assert.equal(selfTapHold.ok, false);
+  if (!selfTapHold.ok) assert.equal(selfTapHold.code, 'selfLoop');
+
+  // Cross-table conflict: CapsLock modifierRemap + CapsLock tapHold with same condition
+  const crossModConflict = compileActiveRules([
+    { kind: 'modifier', fromKey: KEY_CAPS_LOCK, toKey: KEY_LEFT_CONTROL },
+    { kind: 'tapHold', fromKey: KEY_CAPS_LOCK, toIfAlone: { key: KEY_ESCAPE }, toWhileHeld: MOD_HYPER },
+  ]);
+  assert.equal(crossModConflict.ok, false);
+  if (!crossModConflict.ok) assert.equal(crossModConflict.code, 'conflictingRule');
+
+  // Cross-table conflict: regular key chord + tapHold with same condition
+  const crossChordConflict = compileActiveRules([
+    { kind: 'chord', fromKey: 0x31, fromModifiers: MOD_CONTROL, toKey: KEY_ESCAPE, toModifiers: 0 },
+    { kind: 'tapHold', fromKey: 0x31, toIfAlone: { key: 0x31 }, toWhileHeld: MOD_SHIFT },
+  ]);
+  assert.equal(crossChordConflict.ok, false);
+  if (!crossChordConflict.ok) assert.equal(crossChordConflict.code, 'conflictingRule');
 
   // Exactly MAX_RULES (64) succeeds; 65 fails
   const maxRules: KeyMappingRule[] = [];
@@ -131,62 +313,232 @@ test('compileActiveRules enforces #7673 CompiledRuleSet invariants', () => {
   );
 });
 
-test('all built-in presets compile cleanly under #7673 rules', () => {
-  assert.ok(KEY_PRESETS.length >= 4);
+test('app-scoped conditions normalize, allow distinct scopes on same key, and reject invalid bundle IDs', () => {
+  // All built-in common app bundles must be valid
+  for (const app of COMMON_APP_BUNDLES) {
+    assert.equal(isValidBundleId(app.bundleId), true, 'invalid built-in bundle: ' + app.bundleId);
+  }
+
+  // Same source key with different app conditions compiles cleanly
+  const scopedRes = compileActiveRules([
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeldKeys: [KEY_LEFT_CONTROL],
+      frontmostApplicationIf: [' com.apple.Terminal ', 'com.googlecode.iterm2', 'COM.APPLE.TERMINAL'],
+    },
+    {
+      kind: 'tapHold',
+      fromKey: KEY_CAPS_LOCK,
+      toIfAlone: { key: KEY_ESCAPE },
+      toWhileHeld: MOD_HYPER,
+      frontmostApplicationUnless: ['com.apple.Terminal', 'com.googlecode.iterm2'],
+    },
+  ]);
+  assert.equal(scopedRes.ok, true);
+  if (scopedRes.ok) {
+    assert.deepEqual(scopedRes.tapHoldRules[0]!.frontmostApplicationIf, [
+      'com.apple.terminal',
+      'com.googlecode.iterm2',
+    ]);
+    assert.equal('frontmostApplicationUnless' in scopedRes.tapHoldRules[0]!, false);
+    assert.deepEqual(scopedRes.tapHoldRules[1]!.frontmostApplicationUnless, [
+      'com.apple.terminal',
+      'com.googlecode.iterm2',
+    ]);
+  }
+
+  // Same normalized condition on same key is rejected as duplicate
+  const dupScoped = compileActiveRules([
+    {
+      kind: 'modifier',
+      fromKey: KEY_CAPS_LOCK,
+      toKey: KEY_LEFT_CONTROL,
+      frontmostApplicationIf: ['com.apple.Terminal'],
+    },
+    {
+      kind: 'modifier',
+      fromKey: KEY_CAPS_LOCK,
+      toKey: KEY_ESCAPE,
+      frontmostApplicationIf: ['COM.APPLE.TERMINAL'],
+    },
+  ]);
+  assert.equal(dupScoped.ok, false);
+  if (!dupScoped.ok) assert.equal(dupScoped.code, 'duplicateRule');
+
+  // Invalid bundle IDs rejected: empty, whitespace, control chars, >255 bytes, >32 entries
+  for (const bad of ['', '   ', 'com.apple Terminal', 'com.app\tfoo', 'com.app\nfoo', 'a'.repeat(256)]) {
+    assert.equal(isValidBundleId(bad), false, 'expected invalid: ' + JSON.stringify(bad));
+    const res = compileActiveRules([
+      {
+        kind: 'modifier',
+        fromKey: KEY_CAPS_LOCK,
+        toKey: KEY_LEFT_CONTROL,
+        frontmostApplicationIf: [bad],
+      },
+    ]);
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'invalidBundleId');
+  }
+
+  const tooManyApps = Array.from({ length: MAX_APP_CONDITIONS_PER_RULE + 1 }, (_, i) => 'com.example.app' + i);
+  const tooManyRes = compileActiveRules([
+    {
+      kind: 'modifier',
+      fromKey: KEY_CAPS_LOCK,
+      toKey: KEY_LEFT_CONTROL,
+      frontmostApplicationUnless: tooManyApps,
+    },
+  ]);
+  assert.equal(tooManyRes.ok, false);
+  if (!tooManyRes.ok) assert.equal(tooManyRes.code, 'tooManyAppConditions');
+});
+
+test('all built-in presets compile cleanly under #7724 rules', () => {
+  assert.ok(KEY_PRESETS.length >= 9);
   for (const preset of KEY_PRESETS) {
     const res = compileActiveRules(preset.rules);
-    assert.equal(res.ok, true, `preset ${preset.id} failed to compile`);
+    assert.equal(res.ok, true, 'Preset ' + preset.id + ' failed to compile');
   }
 });
 
-test('parseEquation & formatRule handle aliases and reject unsupported keys', () => {
-  const ok = parseEquation('ctrl + j = down');
-  assert.equal(ok.ok, true);
-  if (ok.ok) {
-    assert.deepEqual(ok.rule, {
+test('parseEquation & formatRule handle chords, F-keys, standalone modifiers, and reject invalid inputs', () => {
+  const parsed = parseEquation('Ctrl+J = Down');
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.rule.kind, 'chord');
+    assert.deepEqual(parsed.rule, {
+      kind: 'chord',
       fromKey: 0x26,
       fromModifiers: MOD_CONTROL,
       toKey: 0x7d,
       toModifiers: 0,
     });
-    assert.equal(formatRule(ok.rule), 'Ctrl+J → Down');
-    assert.equal(formatRule(ok.rule, 'symbols'), '⌃J → ↓');
+    assert.equal(formatRule(parsed.rule), 'Ctrl+J → Down');
+    assert.equal(formatChord(0x26, MOD_CONTROL | MOD_SHIFT, 'symbols'), '⌃⇧J');
   }
 
-  const arrow = parseEquation('opt+shift+cmd+c -> esc');
-  assert.equal(arrow.ok, true);
-  if (arrow.ok) {
-    assert.equal(arrow.rule.fromModifiers, MOD_OPTION | MOD_SHIFT | MOD_COMMAND);
-    assert.equal(arrow.rule.toKey, 0x35);
-    assert.equal(formatChord(arrow.rule.fromKey, arrow.rule.fromModifiers), 'Option+Shift+Cmd+C');
+  // Function and navigation keys now supported
+  const fnParsed = parseEquation('cmd+f1 -> home');
+  assert.equal(fnParsed.ok, true);
+  if (fnParsed.ok) {
+    assert.equal(fnParsed.rule.kind, 'chord');
+    if (fnParsed.rule.kind === 'chord') {
+      assert.equal(fnParsed.rule.fromKey, 0x7a);
+      assert.equal(fnParsed.rule.toKey, 0x73);
+    }
   }
 
-  const caps = parseEquation('capslock = escape');
-  assert.equal(caps.ok, false);
-  if (!caps.ok) assert.equal(caps.reason, 'unsupportedKey');
+  // Standalone modifier equation
+  const capsParsed = parseEquation('capslock = lctrl');
+  assert.equal(capsParsed.ok, true);
+  if (capsParsed.ok) {
+    assert.deepEqual(capsParsed.rule, {
+      kind: 'modifier',
+      fromKey: KEY_CAPS_LOCK,
+      toKey: KEY_LEFT_CONTROL,
+    });
+    assert.equal(formatRule(capsParsed.rule), 'Caps Lock → Left Ctrl');
+  }
 
-  const self = parseEquation('ctrl+a = ctrl+a');
-  assert.equal(self.ok, false);
-  if (!self.ok) assert.equal(self.reason, 'selfLoop');
+  // CapsLock as target rejected
+  const badCapsTarget = parseEquation('lctrl = capslock');
+  assert.equal(badCapsTarget.ok, false);
+
+  // Unsupported F20 / fn rejected
+  const badFn = parseEquation('fn = esc');
+  assert.equal(badFn.ok, false);
+  if (!badFn.ok) assert.equal(badFn.reason, 'unsupportedKey');
 
   assert.equal(afterKeyword('remap ctrl+j = down', ['remap', '改键']), 'ctrl+j = down');
-  assert.equal(afterKeyword('改键: ctrl+g = esc', ['remap', '改键']), 'ctrl+g = esc');
+  assert.equal(afterKeyword('改键：capslock = lctrl', ['remap', '改键']), 'capslock = lctrl');
 });
 
-test('parseStoredState supports v2 and gracefully migrates legacy v1 rules', () => {
-  const legacy = JSON.stringify({
-    version: 1,
+test('parseStoredState supports v3, 100% lossless v0.3.0 (v2) migration, and legacy v1 migration', () => {
+  // 1. v0.3.0 (version: 2) lossless migration
+  const v2Raw = JSON.stringify({
+    version: 2,
     rules: [
-      { id: 'r1', equation: 'ctrl + j = down', enabled: true },
-      { id: 'r2', equation: 'capslock = escape', enabled: true }, // unsupported in #7673 -> skipped
+      { id: 'r1', fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0, enabled: true },
+      { id: 'r2', fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: 0x35, toModifiers: 0, enabled: false },
     ],
   });
-  const migrated = parseStoredState(legacy);
-  assert.equal(migrated.version, 2);
-  assert.equal(migrated.rules.length, 1);
-  assert.equal(migrated.rules[0]!.id, 'r1');
-  assert.equal(migrated.rules[0]!.fromKey, 0x26);
-  assert.equal(migrated.rules[0]!.toKey, 0x7d);
+  const migratedV2 = parseStoredState(v2Raw);
+  assert.equal(migratedV2.version, 3);
+  assert.equal(migratedV2.rules.length, 2);
+  assert.deepEqual(migratedV2.rules[0], {
+    id: 'r1',
+    kind: 'chord',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x7d,
+    toModifiers: 0,
+    enabled: true,
+  });
+  assert.deepEqual(migratedV2.rules[1], {
+    id: 'r2',
+    kind: 'chord',
+    fromKey: 0x05,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x35,
+    toModifiers: 0,
+    enabled: false,
+  });
 
-  assert.deepEqual(parseStoredState('not-json'), { version: 2, rules: [] });
+  // 2. v0.4.0 (version: 3) round-trip with tapHold, modifier, chord & app conditions
+  const v3Raw = JSON.stringify({
+    version: 3,
+    rules: [
+      {
+        id: 'th1',
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeldKeys: [KEY_LEFT_CONTROL],
+        aloneTimeoutMs: 220,
+        frontmostApplicationUnless: ['com.apple.dt.Xcode'],
+        enabled: true,
+      },
+      {
+        id: 'mod1',
+        kind: 'modifier',
+        fromKey: KEY_RIGHT_COMMAND,
+        toKey: KEY_RIGHT_OPTION,
+        frontmostApplicationIf: ['com.apple.Terminal'],
+        enabled: true,
+      },
+      // Conflicting CapsLock modifier with same condition gets auto-disabled rather than dropped
+      {
+        id: 'mod-conflict',
+        kind: 'modifier',
+        fromKey: KEY_CAPS_LOCK,
+        toKey: KEY_LEFT_CONTROL,
+        frontmostApplicationUnless: ['com.apple.dt.Xcode'],
+        enabled: true,
+      },
+    ],
+  });
+  const parsedV3 = parseStoredState(v3Raw);
+  assert.equal(parsedV3.version, 3);
+  assert.equal(parsedV3.rules.length, 3);
+  assert.equal(parsedV3.rules[0]!.kind, 'tapHold');
+  assert.deepEqual(parsedV3.rules[0]!.frontmostApplicationUnless, ['com.apple.dt.xcode']);
+  assert.equal(parsedV3.rules[1]!.kind, 'modifier');
+  assert.equal(parsedV3.rules[2]!.enabled, false);
+
+  // 3. Legacy v1 migration still works
+  const v1Raw = JSON.stringify({
+    version: 1,
+    rules: [
+      { id: 'old-1', equation: 'ctrl+g = esc', enabled: true },
+      { id: 'old-bad', equation: 'fn = esc', enabled: true },
+    ],
+  });
+  const migratedV1 = parseStoredState(v1Raw);
+  assert.equal(migratedV1.rules.length, 1);
+  assert.equal(migratedV1.rules[0]!.id, 'old-1');
+  assert.equal(migratedV1.rules[0]!.kind, 'chord');
+  assert.equal(migratedV1.rules[0]!.fromKey, 0x05);
+  assert.equal(migratedV1.rules[0]!.toKey, KEY_ESCAPE);
 });

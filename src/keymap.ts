@@ -17,25 +17,56 @@
  * under the License.
  */
 
-// Exact limits enforced by Apache Maka PR #7673:
+// Exact limits and constants enforced by Apache Maka PR #7673 & PR #7724:
+// - packages/plugin-sdk/src/workbench.ts
 // - products/maka/desktop-shell/src/key_mapping.rs
+// - products/maka/desktop-shell/src/key_mapping/state_machine.rs
 // - products/maka/desktop-shell/src/leases.rs
 // - products/maka/workbench/app/desktopLeaseHost.ts
 export const MAX_RULES = 64;
 export const CHORD_COUNT = 16;
+export const MAX_APP_CONDITIONS_PER_RULE = 32;
+export const MAX_BUNDLE_ID_LEN = 255;
+export const DEFAULT_ALONE_TIMEOUT_MS = 250;
+export const MIN_ALONE_TIMEOUT_MS = 50;
+export const MAX_ALONE_TIMEOUT_MS = 2000;
+
 export const MAX_SUMMARY_BYTES = 256;
 export const MAX_DETAILS_COUNT = 8;
 export const MAX_DETAIL_BYTES = 160;
 export const MAX_SCOPE_DIGEST_BYTES = 128;
 
-// 4-bit modifier mask from packages/plugin-sdk/src/workbench.ts
+// 4-bit generic modifier mask from packages/plugin-sdk/src/workbench.ts
 export const MOD_SHIFT = 1;
 export const MOD_CONTROL = 2;
 export const MOD_OPTION = 4;
 export const MOD_COMMAND = 8;
+export const MOD_HYPER = MOD_SHIFT | MOD_CONTROL | MOD_OPTION | MOD_COMMAND;
 export const MAX_MODIFIERS = 15;
 
-export type KeyCategory = 'letters' | 'digits' | 'editing' | 'arrows';
+// Carbon virtual key codes for CapsLock & independent left/right modifiers (#7724)
+export const KEY_ESCAPE = 0x35; // 53
+export const KEY_RIGHT_COMMAND = 0x36; // 54
+export const KEY_LEFT_COMMAND = 0x37; // 55
+export const KEY_LEFT_SHIFT = 0x38; // 56
+export const KEY_CAPS_LOCK = 0x39; // 57
+export const KEY_LEFT_OPTION = 0x3a; // 58
+export const KEY_LEFT_CONTROL = 0x3b; // 59
+export const KEY_RIGHT_SHIFT = 0x3c; // 60
+export const KEY_RIGHT_OPTION = 0x3d; // 61
+export const KEY_RIGHT_CONTROL = 0x3e; // 62
+
+// Side-specific modifier bitmask matching state_machine.rs
+const SIDE_LEFT_SHIFT = 1 << 0;
+const SIDE_RIGHT_SHIFT = 1 << 1;
+const SIDE_LEFT_CONTROL = 1 << 2;
+const SIDE_RIGHT_CONTROL = 1 << 3;
+const SIDE_LEFT_OPTION = 1 << 4;
+const SIDE_RIGHT_OPTION = 1 << 5;
+const SIDE_LEFT_COMMAND = 1 << 6;
+const SIDE_RIGHT_COMMAND = 1 << 7;
+
+export type KeyCategory = 'modifiers' | 'letters' | 'digits' | 'editing' | 'arrows' | 'function';
 
 export interface SupportedKeySpec {
   readonly code: number;
@@ -46,28 +77,88 @@ export interface SupportedKeySpec {
   readonly aliases: readonly string[];
 }
 
-export interface KeyMappingRule {
+/**
+ * Exact wire mirror of UiKeyMappingAppCondition (#7724).
+ */
+export interface KeyMappingAppCondition {
+  readonly frontmostApplicationIf?: readonly string[];
+  readonly frontmostApplicationUnless?: readonly string[];
+}
+
+/**
+ * Exact wire mirror of UiKeyMappingRule (#7724).
+ */
+export interface KeyMappingRule extends KeyMappingAppCondition {
   readonly fromKey: number;
   readonly fromModifiers: number;
   readonly toKey: number;
   readonly toModifiers: number;
 }
 
-export interface StoredRule extends KeyMappingRule {
-  readonly id: string;
-  readonly enabled: boolean;
+/**
+ * Exact wire mirror of UiKeyMappingModifierRemap (#7724).
+ */
+export interface KeyMappingModifierRemap extends KeyMappingAppCondition {
+  readonly fromKey: number;
+  readonly toKey: number;
 }
 
+/**
+ * Exact wire mirror of UiKeyMappingKeyAction (#7724).
+ */
+export interface KeyMappingKeyAction {
+  readonly key: number;
+  readonly modifiers?: number;
+}
+
+/**
+ * Exact wire mirror of UiKeyMappingTapHoldRule (#7724).
+ */
+export interface KeyMappingTapHoldRule extends KeyMappingAppCondition {
+  readonly fromKey: number;
+  readonly toIfAlone?: KeyMappingKeyAction;
+  readonly toWhileHeld?: number;
+  readonly toWhileHeldKeys?: readonly number[];
+  readonly aloneTimeoutMs?: number;
+}
+
+export interface ChordRuleSpec extends KeyMappingRule {
+  readonly kind: 'chord';
+}
+
+export interface ModifierRemapSpec extends KeyMappingModifierRemap {
+  readonly kind: 'modifier';
+}
+
+export interface TapHoldRuleSpec extends KeyMappingTapHoldRule {
+  readonly kind: 'tapHold';
+}
+
+export type RuleSpec = ChordRuleSpec | ModifierRemapSpec | TapHoldRuleSpec;
+export type RuleInput = RuleSpec | KeyMappingRule;
+export type RuleKind = RuleSpec['kind'];
+
+export type StoredRule = RuleSpec & {
+  readonly id: string;
+  readonly enabled: boolean;
+};
+
 export interface StoredState {
-  readonly version: 2;
+  readonly version: 3;
   readonly rules: StoredRule[];
+}
+
+export interface CommonAppBundle {
+  readonly bundleId: string;
+  readonly name: string;
 }
 
 export interface KeyPreset {
   readonly id: string;
+  readonly group: 'karabiner' | 'shortcuts';
   readonly titleKey: string;
   readonly descriptionKey: string;
-  readonly rules: readonly KeyMappingRule[];
+  readonly rules: readonly RuleSpec[];
 }
 
 export interface LeaseRequestPayload {
@@ -77,18 +168,37 @@ export interface LeaseRequestPayload {
   readonly scopeDigest: string;
 }
 
+export interface CompiledKeyMappingPayload {
+  readonly rules: readonly KeyMappingRule[];
+  readonly modifierRemaps: readonly KeyMappingModifierRemap[];
+  readonly tapHoldRules: readonly KeyMappingTapHoldRule[];
+  readonly totalCount: number;
+}
+
 export type CompileRuleErrorCode =
   | 'empty'
   | 'tooMany'
   | 'unsupportedFromKey'
   | 'unsupportedToKey'
+  | 'modifierKeyInChord'
+  | 'invalidModifierFromKey'
+  | 'capsLockAsTarget'
   | 'invalidFromModifiers'
   | 'invalidToModifiers'
+  | 'invalidHeldModifiers'
+  | 'duplicateHeldKey'
+  | 'invalidAloneKey'
+  | 'invalidAloneModifiers'
+  | 'invalidAloneTimeout'
   | 'selfLoop'
-  | 'duplicateChord';
+  | 'duplicateChord'
+  | 'duplicateRule'
+  | 'conflictingRule'
+  | 'tooManyAppConditions'
+  | 'invalidBundleId';
 
 export type CompileRulesResult =
-  | { readonly ok: true; readonly rules: readonly KeyMappingRule[] }
+  | ({ readonly ok: true } & CompiledKeyMappingPayload)
   | {
       readonly ok: false;
       readonly code: CompileRuleErrorCode;
@@ -98,7 +208,7 @@ export type CompileRulesResult =
 
 export interface ParsedEquationResult {
   readonly ok: true;
-  readonly rule: KeyMappingRule;
+  readonly rule: ChordRuleSpec | ModifierRemapSpec;
 }
 
 export interface ParsedEquationError {
@@ -108,13 +218,84 @@ export interface ParsedEquationError {
 }
 
 /**
- * Exact 45 macOS Carbon virtual key codes (HIToolbox/Events.h) accepted by
- * products/maka/desktop-shell/src/key_mapping.rs::is_supported_key.
- *
- * CapsLock (0x39), standalone modifier keys, punctuation, and function keys
- * are intentionally omitted because CompiledRuleSet::compile rejects them.
+ * Exact 71 macOS Carbon virtual key codes (HIToolbox/Events.h) accepted by
+ * products/maka/desktop-shell/src/key_mapping.rs::is_supported_key (#7724).
  */
 export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
+  // Caps Lock & Independent Modifiers (9)
+  {
+    code: KEY_CAPS_LOCK,
+    id: 'caps_lock',
+    label: 'Caps Lock',
+    shortLabel: '⇪',
+    category: 'modifiers',
+    aliases: ['capslock', 'caps', 'caps_lock', 'caps-lock', '⇪'],
+  },
+  {
+    code: KEY_LEFT_CONTROL,
+    id: 'left_control',
+    label: 'Left Ctrl',
+    shortLabel: 'L⌃',
+    category: 'modifiers',
+    aliases: ['lctrl', 'leftctrl', 'left_ctrl', 'left-ctrl', 'leftcontrol', 'left_control', 'left-control'],
+  },
+  {
+    code: KEY_RIGHT_CONTROL,
+    id: 'right_control',
+    label: 'Right Ctrl',
+    shortLabel: 'R⌃',
+    category: 'modifiers',
+    aliases: ['rctrl', 'rightctrl', 'right_ctrl', 'right-ctrl', 'rightcontrol', 'right_control', 'right-control'],
+  },
+  {
+    code: KEY_LEFT_OPTION,
+    id: 'left_option',
+    label: 'Left Option',
+    shortLabel: 'L⌥',
+    category: 'modifiers',
+    aliases: ['lopt', 'lalt', 'leftopt', 'leftalt', 'left_option', 'left-option', 'leftoption'],
+  },
+  {
+    code: KEY_RIGHT_OPTION,
+    id: 'right_option',
+    label: 'Right Option',
+    shortLabel: 'R⌥',
+    category: 'modifiers',
+    aliases: ['ropt', 'ralt', 'rightopt', 'rightalt', 'right_option', 'right-option', 'rightoption'],
+  },
+  {
+    code: KEY_LEFT_SHIFT,
+    id: 'left_shift',
+    label: 'Left Shift',
+    shortLabel: 'L⇧',
+    category: 'modifiers',
+    aliases: ['lshift', 'leftshift', 'left_shift', 'left-shift'],
+  },
+  {
+    code: KEY_RIGHT_SHIFT,
+    id: 'right_shift',
+    label: 'Right Shift',
+    shortLabel: 'R⇧',
+    category: 'modifiers',
+    aliases: ['rshift', 'rightshift', 'right_shift', 'right-shift'],
+  },
+  {
+    code: KEY_LEFT_COMMAND,
+    id: 'left_command',
+    label: 'Left Cmd',
+    shortLabel: 'L⌘',
+    category: 'modifiers',
+    aliases: ['lcmd', 'leftcmd', 'left_cmd', 'left-cmd', 'leftcommand', 'left_command', 'left-command'],
+  },
+  {
+    code: KEY_RIGHT_COMMAND,
+    id: 'right_command',
+    label: 'Right Cmd',
+    shortLabel: 'R⌘',
+    category: 'modifiers',
+    aliases: ['rcmd', 'rightcmd', 'right_cmd', 'right-cmd', 'rightcommand', 'right_command', 'right-command'],
+  },
+
   // Letters A-Z (26)
   { code: 0x00, id: 'a', label: 'A', shortLabel: 'A', category: 'letters', aliases: ['a'] },
   { code: 0x0b, id: 'b', label: 'B', shortLabel: 'B', category: 'letters', aliases: ['b'] },
@@ -155,7 +336,7 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
   { code: 0x1c, id: '8', label: '8', shortLabel: '8', category: 'digits', aliases: ['8'] },
   { code: 0x19, id: '9', label: '9', shortLabel: '9', category: 'digits', aliases: ['9'] },
 
-  // Control & Editing (5)
+  // Control, Editing & Navigation (10)
   {
     code: 0x24,
     id: 'return',
@@ -189,12 +370,52 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     aliases: ['delete', 'backspace', 'del', 'bs'],
   },
   {
-    code: 0x35,
+    code: KEY_ESCAPE,
     id: 'escape',
     label: 'Escape',
     shortLabel: '⎋',
     category: 'editing',
     aliases: ['escape', 'esc'],
+  },
+  {
+    code: 0x73,
+    id: 'home',
+    label: 'Home',
+    shortLabel: '↖',
+    category: 'editing',
+    aliases: ['home'],
+  },
+  {
+    code: 0x77,
+    id: 'end',
+    label: 'End',
+    shortLabel: '↘',
+    category: 'editing',
+    aliases: ['end'],
+  },
+  {
+    code: 0x74,
+    id: 'page_up',
+    label: 'Page Up',
+    shortLabel: '⇞',
+    category: 'editing',
+    aliases: ['pageup', 'page_up', 'page-up', 'pgup'],
+  },
+  {
+    code: 0x79,
+    id: 'page_down',
+    label: 'Page Down',
+    shortLabel: '⇟',
+    category: 'editing',
+    aliases: ['pagedown', 'page_down', 'page-down', 'pgdn', 'pgdown'],
+  },
+  {
+    code: 0x75,
+    id: 'forward_delete',
+    label: 'Fwd Del',
+    shortLabel: '⌦',
+    category: 'editing',
+    aliases: ['forwarddelete', 'forward_delete', 'forward-delete', 'fwddelete', 'fwddel'],
   },
 
   // Arrow keys (4)
@@ -230,7 +451,33 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     category: 'arrows',
     aliases: ['up', 'uparrow', 'arrowup'],
   },
+
+  // Function keys F1-F12 (12)
+  { code: 0x7a, id: 'f1', label: 'F1', shortLabel: 'F1', category: 'function', aliases: ['f1'] },
+  { code: 0x78, id: 'f2', label: 'F2', shortLabel: 'F2', category: 'function', aliases: ['f2'] },
+  { code: 0x63, id: 'f3', label: 'F3', shortLabel: 'F3', category: 'function', aliases: ['f3'] },
+  { code: 0x76, id: 'f4', label: 'F4', shortLabel: 'F4', category: 'function', aliases: ['f4'] },
+  { code: 0x60, id: 'f5', label: 'F5', shortLabel: 'F5', category: 'function', aliases: ['f5'] },
+  { code: 0x61, id: 'f6', label: 'F6', shortLabel: 'F6', category: 'function', aliases: ['f6'] },
+  { code: 0x62, id: 'f7', label: 'F7', shortLabel: 'F7', category: 'function', aliases: ['f7'] },
+  { code: 0x64, id: 'f8', label: 'F8', shortLabel: 'F8', category: 'function', aliases: ['f8'] },
+  { code: 0x65, id: 'f9', label: 'F9', shortLabel: 'F9', category: 'function', aliases: ['f9'] },
+  { code: 0x6d, id: 'f10', label: 'F10', shortLabel: 'F10', category: 'function', aliases: ['f10'] },
+  { code: 0x67, id: 'f11', label: 'F11', shortLabel: 'F11', category: 'function', aliases: ['f11'] },
+  { code: 0x6f, id: 'f12', label: 'F12', shortLabel: 'F12', category: 'function', aliases: ['f12'] },
 ] as const;
+
+export const INDEPENDENT_MODIFIER_KEYS: readonly SupportedKeySpec[] = SUPPORTED_KEYS.filter(
+  (k) => k.category === 'modifiers' && k.code !== KEY_CAPS_LOCK,
+);
+
+export const MODIFIER_AND_CAPSLOCK_KEYS: readonly SupportedKeySpec[] = SUPPORTED_KEYS.filter(
+  (k) => k.category === 'modifiers',
+);
+
+export const REGULAR_KEYS: readonly SupportedKeySpec[] = SUPPORTED_KEYS.filter(
+  (k) => k.category !== 'modifiers',
+);
 
 const KEY_BY_CODE = new Map<number, SupportedKeySpec>(
   SUPPORTED_KEYS.map((item) => [item.code, item]),
@@ -260,33 +507,24 @@ const MODIFIER_ALIASES: Record<string, number> = {
   meta: MOD_COMMAND,
   super: MOD_COMMAND,
   '⌘': MOD_COMMAND,
+  hyper: MOD_HYPER,
 };
 
 const KNOWN_UNSUPPORTED_KEYS = new Set<string>([
-  'capslock',
-  'caps',
-  'caps_lock',
-  'caps-lock',
   'fn',
   'function',
-  'home',
-  'end',
-  'pageup',
-  'pagedown',
-  'forwarddelete',
   'insert',
-  'f1',
-  'f2',
-  'f3',
-  'f4',
-  'f5',
-  'f6',
-  'f7',
-  'f8',
-  'f9',
-  'f10',
-  'f11',
-  'f12',
+  'f13',
+  'f14',
+  'f15',
+  'f16',
+  'f17',
+  'f18',
+  'f19',
+  'f20',
+  'volumeup',
+  'volumedown',
+  'mute',
 ]);
 
 export const MODIFIER_OPTIONS = [
@@ -296,61 +534,185 @@ export const MODIFIER_OPTIONS = [
   { bit: MOD_COMMAND, name: 'Cmd', symbol: '⌘' },
 ] as const;
 
+export const COMMON_APP_BUNDLES: readonly CommonAppBundle[] = [
+  { bundleId: 'com.apple.Terminal', name: 'Terminal' },
+  { bundleId: 'com.googlecode.iterm2', name: 'iTerm2' },
+  { bundleId: 'com.mitchellh.ghostty', name: 'Ghostty' },
+  { bundleId: 'com.microsoft.VSCode', name: 'VS Code' },
+  { bundleId: 'com.todesktop.230313mzl4w4u92', name: 'Cursor' },
+  { bundleId: 'com.apple.dt.Xcode', name: 'Xcode' },
+  { bundleId: 'com.apple.Safari', name: 'Safari' },
+  { bundleId: 'com.google.Chrome', name: 'Chrome' },
+  { bundleId: 'dev.warp.Warp-Stable', name: 'Warp' },
+] as const;
+
+const APP_NAME_BY_BUNDLE = new Map<string, string>(
+  COMMON_APP_BUNDLES.map((item) => [item.bundleId.toLowerCase(), item.name]),
+);
+
 export const KEY_PRESETS: readonly KeyPreset[] = [
+  // Karabiner-style v2 presets
+  {
+    id: 'capslock-esc-ctrl',
+    group: 'karabiner',
+    titleKey: 'Caps Lock: Tap Esc / Hold Left Ctrl',
+    descriptionKey: 'Tap Caps Lock for Escape; hold it as Left Control for shortcuts.',
+    rules: [
+      {
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeldKeys: [KEY_LEFT_CONTROL],
+        aloneTimeoutMs: DEFAULT_ALONE_TIMEOUT_MS,
+      },
+    ],
+  },
+  {
+    id: 'capslock-esc-hyper',
+    group: 'karabiner',
+    titleKey: 'Caps Lock: Tap Esc / Hold Hyper',
+    descriptionKey: 'Tap Caps Lock for Escape; hold it as Hyper (Ctrl+Option+Shift+Cmd).',
+    rules: [
+      {
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeld: MOD_HYPER,
+        aloneTimeoutMs: DEFAULT_ALONE_TIMEOUT_MS,
+      },
+    ],
+  },
+  {
+    id: 'capslock-to-ctrl',
+    group: 'karabiner',
+    titleKey: 'Caps Lock → Left Ctrl',
+    descriptionKey: 'Remap Caps Lock directly to Left Control everywhere.',
+    rules: [
+      {
+        kind: 'modifier',
+        fromKey: KEY_CAPS_LOCK,
+        toKey: KEY_LEFT_CONTROL,
+      },
+    ],
+  },
+  {
+    id: 'rcmd-to-ropt',
+    group: 'karabiner',
+    titleKey: 'Right Cmd → Right Option',
+    descriptionKey: 'Turn Right Command into an independent Right Option key.',
+    rules: [
+      {
+        kind: 'modifier',
+        fromKey: KEY_RIGHT_COMMAND,
+        toKey: KEY_RIGHT_OPTION,
+      },
+    ],
+  },
+
+  // Classic chord presets (v0.3.0 preserved)
   {
     id: 'vim-arrows',
+    group: 'shortcuts',
     titleKey: 'Vim Arrows (Ctrl+H/J/K/L)',
     descriptionKey: 'Map Ctrl+H/J/K/L to Left, Down, Up, and Right arrow keys.',
     rules: [
-      { fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 }, // Ctrl+H -> Left
-      { fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 }, // Ctrl+J -> Down
-      { fromKey: 0x28, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 }, // Ctrl+K -> Up
-      { fromKey: 0x25, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 }, // Ctrl+L -> Right
+      { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x28, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x25, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 },
     ],
   },
   {
     id: 'emacs-arrows',
+    group: 'shortcuts',
     titleKey: 'Emacs Navigation (Ctrl+P/N/B/F)',
     descriptionKey: 'Map Ctrl+P/N/B/F to Up, Down, Left, and Right arrow keys.',
     rules: [
-      { fromKey: 0x23, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 }, // Ctrl+P -> Up
-      { fromKey: 0x2d, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 }, // Ctrl+N -> Down
-      { fromKey: 0x0b, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 }, // Ctrl+B -> Left
-      { fromKey: 0x03, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 }, // Ctrl+F -> Right
+      { kind: 'chord', fromKey: 0x23, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x2d, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x0b, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x03, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 },
     ],
   },
   {
     id: 'quick-escape',
+    group: 'shortcuts',
     titleKey: 'Quick Escape (Ctrl+G → Esc)',
     descriptionKey: 'Trigger Escape from the home row with Ctrl+G.',
     rules: [
-      { fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: 0x35, toModifiers: 0 }, // Ctrl+G -> Escape
+      { kind: 'chord', fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: KEY_ESCAPE, toModifiers: 0 },
     ],
   },
   {
     id: 'windows-editing',
+    group: 'shortcuts',
     titleKey: 'Windows Editing (Ctrl+C/V/X/Z → Cmd)',
     descriptionKey: 'Map Ctrl+C, Ctrl+V, Ctrl+X, and Ctrl+Z to Command shortcuts.',
     rules: [
-      { fromKey: 0x08, fromModifiers: MOD_CONTROL, toKey: 0x08, toModifiers: MOD_COMMAND }, // Ctrl+C -> Cmd+C
-      { fromKey: 0x09, fromModifiers: MOD_CONTROL, toKey: 0x09, toModifiers: MOD_COMMAND }, // Ctrl+V -> Cmd+V
-      { fromKey: 0x07, fromModifiers: MOD_CONTROL, toKey: 0x07, toModifiers: MOD_COMMAND }, // Ctrl+X -> Cmd+X
-      { fromKey: 0x06, fromModifiers: MOD_CONTROL, toKey: 0x06, toModifiers: MOD_COMMAND }, // Ctrl+Z -> Cmd+Z
+      { kind: 'chord', fromKey: 0x08, fromModifiers: MOD_CONTROL, toKey: 0x08, toModifiers: MOD_COMMAND },
+      { kind: 'chord', fromKey: 0x09, fromModifiers: MOD_CONTROL, toKey: 0x09, toModifiers: MOD_COMMAND },
+      { kind: 'chord', fromKey: 0x07, fromModifiers: MOD_CONTROL, toKey: 0x07, toModifiers: MOD_COMMAND },
+      { kind: 'chord', fromKey: 0x06, fromModifiers: MOD_CONTROL, toKey: 0x06, toModifiers: MOD_COMMAND },
     ],
   },
   {
     id: 'terminal-edit',
+    group: 'shortcuts',
     titleKey: 'Terminal Edit (Ctrl+H → Delete, Ctrl+M → Return)',
     descriptionKey: 'Use classic Ctrl+H for Delete and Ctrl+M for Return everywhere.',
     rules: [
-      { fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x33, toModifiers: 0 }, // Ctrl+H -> Delete
-      { fromKey: 0x2e, fromModifiers: MOD_CONTROL, toKey: 0x24, toModifiers: 0 }, // Ctrl+M -> Return
+      { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x33, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x2e, fromModifiers: MOD_CONTROL, toKey: 0x24, toModifiers: 0 },
     ],
   },
 ];
 
+export function sideMaskForKey(code: number): number {
+  switch (code) {
+    case KEY_LEFT_SHIFT:
+      return SIDE_LEFT_SHIFT;
+    case KEY_RIGHT_SHIFT:
+      return SIDE_RIGHT_SHIFT;
+    case KEY_LEFT_CONTROL:
+      return SIDE_LEFT_CONTROL;
+    case KEY_RIGHT_CONTROL:
+      return SIDE_RIGHT_CONTROL;
+    case KEY_LEFT_OPTION:
+      return SIDE_LEFT_OPTION;
+    case KEY_RIGHT_OPTION:
+      return SIDE_RIGHT_OPTION;
+    case KEY_LEFT_COMMAND:
+      return SIDE_LEFT_COMMAND;
+    case KEY_RIGHT_COMMAND:
+      return SIDE_RIGHT_COMMAND;
+    default:
+      return 0;
+  }
+}
+
+export function defaultSidesForGeneric(mask: number): number {
+  let sides = 0;
+  if (mask & MOD_SHIFT) sides |= SIDE_LEFT_SHIFT;
+  if (mask & MOD_CONTROL) sides |= SIDE_LEFT_CONTROL;
+  if (mask & MOD_OPTION) sides |= SIDE_LEFT_OPTION;
+  if (mask & MOD_COMMAND) sides |= SIDE_LEFT_COMMAND;
+  return sides;
+}
+
 export function isSupportedKey(code: number): boolean {
   return Number.isInteger(code) && KEY_BY_CODE.has(code);
+}
+
+export function isModifierKey(code: number): boolean {
+  return Number.isInteger(code) && sideMaskForKey(code) !== 0;
+}
+
+export function isCapsLockKey(code: number): boolean {
+  return code === KEY_CAPS_LOCK;
+}
+
+export function isRegularKey(code: number): boolean {
+  return isSupportedKey(code) && !isModifierKey(code) && !isCapsLockKey(code);
 }
 
 export function getKeySpec(code: number): SupportedKeySpec | undefined {
@@ -367,6 +729,154 @@ export function toggleModifier(mask: number, bit: number): number {
 
 export function chordKey(key: number, modifiers: number): string {
   return `${key}:${modifiers}`;
+}
+
+export function normalizeRuleInput(input: RuleInput): RuleSpec {
+  if ('kind' in input) {
+    return input;
+  }
+  return {
+    kind: 'chord',
+    fromKey: input.fromKey,
+    fromModifiers: input.fromModifiers,
+    toKey: input.toKey,
+    toModifiers: input.toModifiers,
+    ...(input.frontmostApplicationIf ? { frontmostApplicationIf: input.frontmostApplicationIf } : {}),
+    ...(input.frontmostApplicationUnless
+      ? { frontmostApplicationUnless: input.frontmostApplicationUnless }
+      : {}),
+  };
+}
+
+export function isValidBundleId(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const bytes = utf8Encode(trimmed);
+  if (bytes.length === 0 || bytes.length > MAX_BUNDLE_ID_LEN) return false;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    // Reject ASCII control characters (0x00..0x1f, 0x7f) and ASCII whitespace (space, tab, etc.)
+    if (b <= 0x20 || b === 0x7f) return false;
+  }
+  return true;
+}
+
+export function normalizeBundleIdList(
+  raw: readonly string[] | undefined,
+):
+  | { readonly ok: true; readonly list: readonly string[] }
+  | { readonly ok: false; readonly code: 'tooManyAppConditions' | 'invalidBundleId'; readonly message: string } {
+  if (!raw || raw.length === 0) {
+    return { ok: true, list: [] };
+  }
+  if (raw.length > MAX_APP_CONDITIONS_PER_RULE) {
+    return {
+      ok: false,
+      code: 'tooManyAppConditions',
+      message: `App condition list cannot exceed ${MAX_APP_CONDITIONS_PER_RULE} bundle IDs.`,
+    };
+  }
+  const normalized: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !isValidBundleId(entry)) {
+      return {
+        ok: false,
+        code: 'invalidBundleId',
+        message: `Invalid bundle identifier: ${String(entry)}`,
+      };
+    }
+    normalized.push(entry.trim().toLowerCase());
+  }
+  normalized.sort();
+  const deduped: string[] = [];
+  for (const id of normalized) {
+    if (deduped.length === 0 || deduped[deduped.length - 1] !== id) {
+      deduped.push(id);
+    }
+  }
+  return { ok: true, list: deduped };
+}
+
+function normalizeCondition(cond: KeyMappingAppCondition):
+  | { readonly ok: true; readonly ifList: readonly string[]; readonly unlessList: readonly string[] }
+  | { readonly ok: false; readonly code: 'tooManyAppConditions' | 'invalidBundleId'; readonly message: string } {
+  const ifRes = normalizeBundleIdList(cond.frontmostApplicationIf);
+  if (!ifRes.ok) return ifRes;
+  const unlessRes = normalizeBundleIdList(cond.frontmostApplicationUnless);
+  if (!unlessRes.ok) return unlessRes;
+  return { ok: true, ifList: ifRes.list, unlessList: unlessRes.list };
+}
+
+function conditionKeyFromLists(ifList: readonly string[], unlessList: readonly string[]): string {
+  if (ifList.length === 0 && unlessList.length === 0) return '';
+  return `if=[${ifList.join(',')}]|unless=[${unlessList.join(',')}]`;
+}
+
+export function conditionKeyForRule(cond: KeyMappingAppCondition): string {
+  const res = normalizeCondition(cond);
+  if (!res.ok) return '__invalid__';
+  return conditionKeyFromLists(res.ifList, res.unlessList);
+}
+
+function attachCondition<T extends Record<string, unknown>>(
+  base: T,
+  ifList: readonly string[],
+  unlessList: readonly string[],
+): T & KeyMappingAppCondition {
+  const out: Record<string, unknown> = { ...base };
+  if (ifList.length > 0) {
+    out.frontmostApplicationIf = [...ifList];
+  }
+  if (unlessList.length > 0) {
+    out.frontmostApplicationUnless = [...unlessList];
+  }
+  return out as T & KeyMappingAppCondition;
+}
+
+export function formatAppDisplayName(bundleId: string): string {
+  const known = APP_NAME_BY_BUNDLE.get(bundleId.trim().toLowerCase());
+  return known ?? bundleId.trim();
+}
+
+export function formatAppConditionSummary(
+  cond: KeyMappingAppCondition,
+  formatters?: {
+    readonly onlyIn?: (apps: string) => string;
+    readonly exceptIn?: (apps: string) => string;
+  },
+): string {
+  const parts: string[] = [];
+  if (cond.frontmostApplicationIf && cond.frontmostApplicationIf.length > 0) {
+    const names = cond.frontmostApplicationIf.map(formatAppDisplayName).join(', ');
+    parts.push(formatters?.onlyIn ? formatters.onlyIn(names) : `Only in ${names}`);
+  }
+  if (cond.frontmostApplicationUnless && cond.frontmostApplicationUnless.length > 0) {
+    const names = cond.frontmostApplicationUnless.map(formatAppDisplayName).join(', ');
+    parts.push(formatters?.exceptIn ? formatters.exceptIn(names) : `Except ${names}`);
+  }
+  return parts.join(' · ');
+}
+
+export function formatModifierMask(mask: number, style: 'text' | 'symbols' = 'text'): string {
+  if (mask === MOD_HYPER) {
+    return style === 'symbols' ? '⌃⌥⇧⌘' : 'Hyper (Ctrl+Option+Shift+Cmd)';
+  }
+  const parts: string[] = [];
+  if (mask & MOD_CONTROL) parts.push(style === 'symbols' ? '⌃' : 'Ctrl');
+  if (mask & MOD_OPTION) parts.push(style === 'symbols' ? '⌥' : 'Option');
+  if (mask & MOD_SHIFT) parts.push(style === 'symbols' ? '⇧' : 'Shift');
+  if (mask & MOD_COMMAND) parts.push(style === 'symbols' ? '⌘' : 'Cmd');
+  return style === 'symbols' ? parts.join('') : parts.join('+');
+}
+
+export function formatHeldKeys(keys: readonly number[], style: 'text' | 'symbols' = 'text'): string {
+  const sorted = [...keys].sort((a, b) => a - b);
+  return sorted
+    .map((code) => {
+      const spec = getKeySpec(code);
+      return spec ? (style === 'symbols' ? spec.shortLabel : spec.label) : `#${code}`;
+    })
+    .join(style === 'symbols' ? '' : '+');
 }
 
 export function formatChord(
@@ -388,106 +898,316 @@ export function formatChord(
   return parts.join('+');
 }
 
-export function formatRule(rule: KeyMappingRule, style: 'text' | 'symbols' = 'text'): string {
-  return `${formatChord(rule.fromKey, rule.fromModifiers, style)} → ${formatChord(rule.toKey, rule.toModifiers, style)}`;
+export function formatRule(input: RuleInput, style: 'text' | 'symbols' = 'text'): string {
+  const rule = normalizeRuleInput(input);
+  let core: string;
+  if (rule.kind === 'chord') {
+    core = `${formatChord(rule.fromKey, rule.fromModifiers, style)} → ${formatChord(rule.toKey, rule.toModifiers, style)}`;
+  } else if (rule.kind === 'modifier') {
+    const fromSpec = getKeySpec(rule.fromKey);
+    const toSpec = getKeySpec(rule.toKey);
+    const fromLabel = fromSpec ? (style === 'symbols' ? fromSpec.shortLabel : fromSpec.label) : `#${rule.fromKey}`;
+    const toLabel = toSpec ? (style === 'symbols' ? toSpec.shortLabel : toSpec.label) : `#${rule.toKey}`;
+    core = `${fromLabel} → ${toLabel}`;
+  } else {
+    const fromSpec = getKeySpec(rule.fromKey);
+    const fromLabel = fromSpec ? (style === 'symbols' ? fromSpec.shortLabel : fromSpec.label) : `#${rule.fromKey}`;
+    const heldLabel =
+      rule.toWhileHeldKeys && rule.toWhileHeldKeys.length > 0
+        ? formatHeldKeys(rule.toWhileHeldKeys, style)
+        : formatModifierMask(rule.toWhileHeld ?? 0, style);
+    const tapPart = rule.toIfAlone
+      ? `Tap ${formatChord(rule.toIfAlone.key, rule.toIfAlone.modifiers ?? 0, style)} / `
+      : '';
+    core = `${fromLabel} → ${tapPart}Hold ${heldLabel}`;
+  }
+  const appSummary = formatAppConditionSummary(rule);
+  return appSummary ? `${core} [${appSummary}]` : core;
+}
+
+function compileHeldSides(
+  toWhileHeld: number | undefined,
+  toWhileHeldKeys: readonly number[] | undefined,
+):
+  | { readonly ok: true; readonly sides: number; readonly normalizedKeys?: readonly number[] }
+  | { readonly ok: false; readonly code: 'invalidHeldModifiers' | 'duplicateHeldKey'; readonly message: string } {
+  const hasMask = toWhileHeld !== undefined;
+  const hasKeys = toWhileHeldKeys !== undefined;
+  if (hasMask === hasKeys) {
+    return {
+      ok: false,
+      code: 'invalidHeldModifiers',
+      message: 'Tap-hold rule must specify either generic held modifiers or side-specific modifier keys.',
+    };
+  }
+  if (hasMask) {
+    if (!Number.isInteger(toWhileHeld) || toWhileHeld! < 1 || toWhileHeld! > MAX_MODIFIERS) {
+      return {
+        ok: false,
+        code: 'invalidHeldModifiers',
+        message: `toWhileHeld must be in range 1..15, got ${String(toWhileHeld)}`,
+      };
+    }
+    return { ok: true, sides: defaultSidesForGeneric(toWhileHeld!) };
+  }
+  const keys = toWhileHeldKeys!;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > 8) {
+    return {
+      ok: false,
+      code: 'invalidHeldModifiers',
+      message: 'toWhileHeldKeys must contain between 1 and 8 independent modifier keys.',
+    };
+  }
+  let sides = 0;
+  for (const key of keys) {
+    const bit = sideMaskForKey(key);
+    if (bit === 0) {
+      return {
+        ok: false,
+        code: 'invalidHeldModifiers',
+        message: `Held key ${key} must be an independent left/right modifier key.`,
+      };
+    }
+    if ((sides & bit) !== 0) {
+      return {
+        ok: false,
+        code: 'duplicateHeldKey',
+        message: `Duplicate modifier key ${key} in toWhileHeldKeys.`,
+      };
+    }
+    sides |= bit;
+  }
+  return { ok: true, sides, normalizedKeys: [...keys].sort((a, b) => a - b) };
+}
+
+/**
+ * Checks whether two rules conflict under #7724 CompiledRuleSet::compile_v2 invariants.
+ */
+export function rulesConflict(aInput: RuleInput, bInput: RuleInput): boolean {
+  const a = normalizeRuleInput(aInput);
+  const b = normalizeRuleInput(bInput);
+  const condA = conditionKeyForRule(a);
+  const condB = conditionKeyForRule(b);
+  if (condA !== condB) return false;
+
+  if (a.kind === 'chord' && b.kind === 'chord') {
+    return a.fromKey === b.fromKey && a.fromModifiers === b.fromModifiers;
+  }
+  if (a.kind === 'modifier' && b.kind === 'modifier') {
+    return a.fromKey === b.fromKey;
+  }
+  if (a.kind === 'tapHold' && b.kind === 'tapHold') {
+    return a.fromKey === b.fromKey;
+  }
+  if (a.kind === 'tapHold' && b.kind === 'modifier') {
+    return (isModifierKey(a.fromKey) || isCapsLockKey(a.fromKey)) && a.fromKey === b.fromKey;
+  }
+  if (a.kind === 'modifier' && b.kind === 'tapHold') {
+    return (isModifierKey(b.fromKey) || isCapsLockKey(b.fromKey)) && a.fromKey === b.fromKey;
+  }
+  if (a.kind === 'tapHold' && b.kind === 'chord') {
+    return isRegularKey(a.fromKey) && a.fromKey === b.fromKey;
+  }
+  if (a.kind === 'chord' && b.kind === 'tapHold') {
+    return isRegularKey(b.fromKey) && a.fromKey === b.fromKey;
+  }
+  return false;
 }
 
 export function validateSingleRule(
-  rule: KeyMappingRule,
-  existingRules: readonly Pick<KeyMappingRule, 'fromKey' | 'fromModifiers'>[] = [],
+  input: RuleInput,
+  existingRules: readonly RuleInput[] = [],
 ): { readonly ok: true } | { readonly ok: false; readonly code: CompileRuleErrorCode } {
-  if (!isSupportedKey(rule.fromKey)) return { ok: false, code: 'unsupportedFromKey' };
-  if (!isSupportedKey(rule.toKey)) return { ok: false, code: 'unsupportedToKey' };
-  if (!isValidModifiers(rule.fromModifiers)) return { ok: false, code: 'invalidFromModifiers' };
-  if (!isValidModifiers(rule.toModifiers)) return { ok: false, code: 'invalidToModifiers' };
-  if (rule.fromKey === rule.toKey && rule.fromModifiers === rule.toModifiers) {
-    return { ok: false, code: 'selfLoop' };
+  const rule = normalizeRuleInput(input);
+  const cond = normalizeCondition(rule);
+  if (!cond.ok) {
+    return { ok: false, code: cond.code };
   }
-  const targetChord = chordKey(rule.fromKey, rule.fromModifiers);
-  for (const existing of existingRules) {
-    if (chordKey(existing.fromKey, existing.fromModifiers) === targetChord) {
-      return { ok: false, code: 'duplicateChord' };
+
+  if (rule.kind === 'chord') {
+    if (!isSupportedKey(rule.fromKey)) return { ok: false, code: 'unsupportedFromKey' };
+    if (!isSupportedKey(rule.toKey)) return { ok: false, code: 'unsupportedToKey' };
+    if (isModifierKey(rule.fromKey) || isCapsLockKey(rule.fromKey)) {
+      return { ok: false, code: 'modifierKeyInChord' };
+    }
+    if (isModifierKey(rule.toKey) || isCapsLockKey(rule.toKey)) {
+      return { ok: false, code: 'modifierKeyInChord' };
+    }
+    if (!isValidModifiers(rule.fromModifiers)) return { ok: false, code: 'invalidFromModifiers' };
+    if (!isValidModifiers(rule.toModifiers)) return { ok: false, code: 'invalidToModifiers' };
+    if (rule.fromKey === rule.toKey && rule.fromModifiers === rule.toModifiers) {
+      return { ok: false, code: 'selfLoop' };
+    }
+  } else if (rule.kind === 'modifier') {
+    if (!isModifierKey(rule.fromKey) && !isCapsLockKey(rule.fromKey)) {
+      return { ok: false, code: 'invalidModifierFromKey' };
+    }
+    if (!isSupportedKey(rule.toKey)) return { ok: false, code: 'unsupportedToKey' };
+    if (isCapsLockKey(rule.toKey)) return { ok: false, code: 'capsLockAsTarget' };
+    if (rule.fromKey === rule.toKey) return { ok: false, code: 'selfLoop' };
+  } else {
+    if (!isSupportedKey(rule.fromKey)) return { ok: false, code: 'unsupportedFromKey' };
+    const held = compileHeldSides(rule.toWhileHeld, rule.toWhileHeldKeys);
+    if (!held.ok) return { ok: false, code: held.code };
+    if (rule.toIfAlone !== undefined) {
+      if (!isSupportedKey(rule.toIfAlone.key) || !isRegularKey(rule.toIfAlone.key)) {
+        return { ok: false, code: 'invalidAloneKey' };
+      }
+      const aloneMods = rule.toIfAlone.modifiers ?? 0;
+      if (!isValidModifiers(aloneMods)) {
+        return { ok: false, code: 'invalidAloneModifiers' };
+      }
+    } else if (sideMaskForKey(rule.fromKey) === held.sides) {
+      return { ok: false, code: 'selfLoop' };
+    }
+    const timeout = rule.aloneTimeoutMs ?? DEFAULT_ALONE_TIMEOUT_MS;
+    if (!Number.isInteger(timeout) || timeout < MIN_ALONE_TIMEOUT_MS || timeout > MAX_ALONE_TIMEOUT_MS) {
+      return { ok: false, code: 'invalidAloneTimeout' };
     }
   }
+
+  for (const peerInput of existingRules) {
+    const peer = normalizeRuleInput(peerInput);
+    if (rulesConflict(rule, peer)) {
+      if (rule.kind === 'chord' && peer.kind === 'chord') {
+        return { ok: false, code: 'duplicateChord' };
+      }
+      if (rule.kind === peer.kind) {
+        return { ok: false, code: 'duplicateRule' };
+      }
+      return { ok: false, code: 'conflictingRule' };
+    }
+  }
+
   return { ok: true };
 }
 
 /**
- * Mirrors CompiledRuleSet::compile in products/maka/desktop-shell/src/key_mapping.rs.
+ * Mirrors CompiledRuleSet::compile_v2 in products/maka/desktop-shell/src/key_mapping.rs (#7724).
  */
-export function compileActiveRules(rules: readonly KeyMappingRule[]): CompileRulesResult {
-  if (rules.length === 0) {
+export function compileActiveRules(inputs: readonly RuleInput[]): CompileRulesResult {
+  if (inputs.length === 0) {
     return { ok: false, code: 'empty', message: 'At least one enabled rule is required.' };
   }
-  if (rules.length > MAX_RULES) {
+  if (inputs.length > MAX_RULES) {
     return {
       ok: false,
       code: 'tooMany',
       message: `At most ${MAX_RULES} rules can be active at once.`,
     };
   }
-  const seen = new Set<string>();
-  const compiled: KeyMappingRule[] = [];
-  for (let i = 0; i < rules.length; i++) {
-    const rule = rules[i]!;
-    if (!isSupportedKey(rule.fromKey)) {
+
+  const rules: KeyMappingRule[] = [];
+  const modifierRemaps: KeyMappingModifierRemap[] = [];
+  const tapHoldRules: KeyMappingTapHoldRule[] = [];
+  const accepted: RuleSpec[] = [];
+
+  for (let i = 0; i < inputs.length; i++) {
+    const spec = normalizeRuleInput(inputs[i]!);
+    const cond = normalizeCondition(spec);
+    if (!cond.ok) {
+      return { ok: false, code: cond.code, ruleIndex: i, message: cond.message };
+    }
+
+    const validation = validateSingleRule(spec, accepted);
+    if (!validation.ok) {
       return {
         ok: false,
-        code: 'unsupportedFromKey',
+        code: validation.code,
         ruleIndex: i,
-        message: `Unsupported fromKey: ${rule.fromKey}`,
+        message: `Invalid rule #${i + 1}: ${validation.code}`,
       };
     }
-    if (!isSupportedKey(rule.toKey)) {
-      return {
-        ok: false,
-        code: 'unsupportedToKey',
-        ruleIndex: i,
-        message: `Unsupported toKey: ${rule.toKey}`,
+
+    if (spec.kind === 'chord') {
+      const wire = attachCondition(
+        {
+          fromKey: spec.fromKey,
+          fromModifiers: spec.fromModifiers,
+          toKey: spec.toKey,
+          toModifiers: spec.toModifiers,
+        },
+        cond.ifList,
+        cond.unlessList,
+      );
+      rules.push(wire);
+      accepted.push({ kind: 'chord', ...wire });
+    } else if (spec.kind === 'modifier') {
+      const wire = attachCondition(
+        {
+          fromKey: spec.fromKey,
+          toKey: spec.toKey,
+        },
+        cond.ifList,
+        cond.unlessList,
+      );
+      modifierRemaps.push(wire);
+      accepted.push({ kind: 'modifier', ...wire });
+    } else {
+      const held = compileHeldSides(spec.toWhileHeld, spec.toWhileHeldKeys);
+      if (!held.ok) {
+        return { ok: false, code: held.code, ruleIndex: i, message: held.message };
+      }
+      const base: Record<string, unknown> = {
+        fromKey: spec.fromKey,
       };
+      if (spec.toIfAlone !== undefined) {
+        const aloneMods = spec.toIfAlone.modifiers ?? 0;
+        base.toIfAlone =
+          aloneMods > 0 ? { key: spec.toIfAlone.key, modifiers: aloneMods } : { key: spec.toIfAlone.key };
+      }
+      if (spec.toWhileHeld !== undefined) {
+        base.toWhileHeld = spec.toWhileHeld;
+      } else if (held.normalizedKeys) {
+        base.toWhileHeldKeys = [...held.normalizedKeys];
+      }
+      if (spec.aloneTimeoutMs !== undefined) {
+        base.aloneTimeoutMs = spec.aloneTimeoutMs;
+      }
+      const wire = attachCondition(base, cond.ifList, cond.unlessList) as KeyMappingTapHoldRule;
+      tapHoldRules.push(wire);
+      accepted.push({ kind: 'tapHold', ...wire });
     }
-    if (!isValidModifiers(rule.fromModifiers)) {
-      return {
-        ok: false,
-        code: 'invalidFromModifiers',
-        ruleIndex: i,
-        message: `fromModifiers out of range (0..15): ${rule.fromModifiers}`,
-      };
-    }
-    if (!isValidModifiers(rule.toModifiers)) {
-      return {
-        ok: false,
-        code: 'invalidToModifiers',
-        ruleIndex: i,
-        message: `toModifiers out of range (0..15): ${rule.toModifiers}`,
-      };
-    }
-    if (rule.fromKey === rule.toKey && rule.fromModifiers === rule.toModifiers) {
-      return {
-        ok: false,
-        code: 'selfLoop',
-        ruleIndex: i,
-        message: 'Self-loop key mapping rule is not allowed.',
-      };
-    }
-    const ck = chordKey(rule.fromKey, rule.fromModifiers);
-    if (seen.has(ck)) {
-      return {
-        ok: false,
-        code: 'duplicateChord',
-        ruleIndex: i,
-        message: `Duplicate mapping chord: ${formatChord(rule.fromKey, rule.fromModifiers)}`,
-      };
-    }
-    seen.add(ck);
-    compiled.push({
-      fromKey: rule.fromKey,
-      fromModifiers: rule.fromModifiers,
-      toKey: rule.toKey,
-      toModifiers: rule.toModifiers,
-    });
   }
-  return { ok: true, rules: compiled };
+
+  return {
+    ok: true,
+    rules,
+    modifierRemaps,
+    tapHoldRules,
+    totalCount: rules.length + modifierRemaps.length + tapHoldRules.length,
+  };
+}
+
+/**
+ * Canonical fingerprint of a single rule for preset matching and scope digesting.
+ */
+export function ruleCanonicalKey(input: RuleInput): string {
+  const rule = normalizeRuleInput(input);
+  const cond = normalizeCondition(rule);
+  const condPart = cond.ok ? conditionKeyFromLists(cond.ifList, cond.unlessList) : '__invalid__';
+
+  if (rule.kind === 'chord') {
+    return `c|${rule.fromKey}:${rule.fromModifiers}->${rule.toKey}:${rule.toModifiers}|${condPart}`;
+  }
+  if (rule.kind === 'modifier') {
+    return `m|${rule.fromKey}->${rule.toKey}|${condPart}`;
+  }
+  const alonePart = rule.toIfAlone
+    ? `${rule.toIfAlone.key}:${rule.toIfAlone.modifiers ?? 0}`
+    : 'none';
+  const heldPart =
+    rule.toWhileHeld !== undefined
+      ? `mask:${rule.toWhileHeld}`
+      : `keys:${[...(rule.toWhileHeldKeys ?? [])].sort((a, b) => a - b).join(',')}`;
+  const timeout = rule.aloneTimeoutMs ?? DEFAULT_ALONE_TIMEOUT_MS;
+  return `t|${rule.fromKey}|${alonePart}|${heldPart}|${timeout}|${condPart}`;
+}
+
+export function isPresetEnabled(preset: KeyPreset, rules: readonly StoredRule[]): boolean {
+  if (preset.rules.length === 0) return false;
+  const enabledSet = new Set(rules.filter((r) => r.enabled).map((r) => ruleCanonicalKey(r)));
+  return preset.rules.every((r) => enabledSet.has(ruleCanonicalKey(r)));
 }
 
 function parseChordString(
@@ -536,12 +1256,41 @@ export function parseEquation(raw: string): ParsedEquationResult | ParsedEquatio
   if (!left.ok) return left;
   const right = parseChordString(match[2]!);
   if (!right.ok) return right;
+
+  const leftIsModOrCaps = isModifierKey(left.key) || isCapsLockKey(left.key);
+  const rightIsModOrCaps = isModifierKey(right.key) || isCapsLockKey(right.key);
+
+  if (leftIsModOrCaps) {
+    if (left.modifiers !== 0 || right.modifiers !== 0) {
+      return { ok: false, reason: 'format' };
+    }
+    if (isCapsLockKey(right.key)) {
+      return { ok: false, reason: 'unsupportedKey', token: 'capslock' };
+    }
+    if (left.key === right.key) {
+      return { ok: false, reason: 'selfLoop' };
+    }
+    return {
+      ok: true,
+      rule: {
+        kind: 'modifier',
+        fromKey: left.key,
+        toKey: right.key,
+      },
+    };
+  }
+
+  if (rightIsModOrCaps) {
+    return { ok: false, reason: 'format' };
+  }
+
   if (left.key === right.key && left.modifiers === right.modifiers) {
     return { ok: false, reason: 'selfLoop' };
   }
   return {
     ok: true,
     rule: {
+      kind: 'chord',
       fromKey: left.key,
       fromModifiers: left.modifiers,
       toKey: right.key,
@@ -615,7 +1364,6 @@ export function truncateUtf8(input: string, maxBytes: number): string {
   }
   const candidate = out.trimEnd();
   if (candidate.length === 0) {
-    // Edge case: maxBytes too small for ellipsis + first char
     let raw = '';
     let rawUsed = 0;
     for (const ch of trimmed) {
@@ -719,22 +1467,39 @@ export function sha256Hex(input: string): string {
 
 /**
  * Deterministic canonical digest over active rules.
- * Independent of rule ordering in UI; changes whenever any active rule is added,
- * removed, toggled, or modified. Always 70 ASCII bytes (<= 128B limit).
+ * - Preserves exact v0.3.0 km-v1-<sha256> format when all rules are unconditional chords.
+ * - Uses km-v2-<sha256> whenever any v2 feature (modifierRemaps, tapHoldRules, or app conditions)
+ *   is present. Always 70 ASCII bytes (<= 128B limit).
  */
-export function computeScopeDigest(rules: readonly KeyMappingRule[]): string {
-  const canonical = [...rules]
-    .sort(
-      (a, b) =>
-        a.fromKey - b.fromKey ||
-        a.fromModifiers - b.fromModifiers ||
-        a.toKey - b.toKey ||
-        a.toModifiers - b.toModifiers,
-    )
-    .map((r) => `${r.fromKey}:${r.fromModifiers}->${r.toKey}:${r.toModifiers}`)
+export function computeScopeDigest(inputs: readonly RuleInput[]): string {
+  const normalized = inputs.map(normalizeRuleInput);
+  const isPureV1 = normalized.every(
+    (r) =>
+      r.kind === 'chord' &&
+      (!r.frontmostApplicationIf || r.frontmostApplicationIf.length === 0) &&
+      (!r.frontmostApplicationUnless || r.frontmostApplicationUnless.length === 0),
+  );
+
+  if (isPureV1) {
+    const chords = normalized as ChordRuleSpec[];
+    const canonical = [...chords]
+      .sort(
+        (a, b) =>
+          a.fromKey - b.fromKey ||
+          a.fromModifiers - b.fromModifiers ||
+          a.toKey - b.toKey ||
+          a.toModifiers - b.toModifiers,
+      )
+      .map((r) => `${r.fromKey}:${r.fromModifiers}->${r.toKey}:${r.toModifiers}`)
+      .join(';');
+    return truncateUtf8(`km-v1-${sha256Hex(canonical)}`, MAX_SCOPE_DIGEST_BYTES);
+  }
+
+  const canonical = normalized
+    .map((r) => ruleCanonicalKey(r))
+    .sort()
     .join(';');
-  const digest = `km-v1-${sha256Hex(canonical)}`;
-  return truncateUtf8(digest, MAX_SCOPE_DIGEST_BYTES);
+  return truncateUtf8(`km-v2-${sha256Hex(canonical)}`, MAX_SCOPE_DIGEST_BYTES);
 }
 
 export interface BuildLeaseRequestOptions {
@@ -743,31 +1508,32 @@ export interface BuildLeaseRequestOptions {
 }
 
 /**
- * Builds a lease request strictly guaranteed to satisfy all #7673 byte limits:
+ * Builds a lease request strictly guaranteed to satisfy all #7673 / #7724 byte limits:
  * - summary: non-empty, <= 256 UTF-8 bytes
  * - details: length <= 8, each item non-empty & <= 160 UTF-8 bytes
  * - scopeDigest: deterministic, <= 128 UTF-8 bytes
  */
 export function buildLeaseRequest(
-  activeRules: readonly KeyMappingRule[],
+  activeRules: readonly RuleInput[],
   options: BuildLeaseRequestOptions,
 ): LeaseRequestPayload {
-  const rawSummary = options.summaryText.trim() || `Remap ${activeRules.length} global keyboard rules`;
+  const normalized = activeRules.map(normalizeRuleInput);
+  const rawSummary = options.summaryText.trim() || `Remap ${normalized.length} global keyboard rules`;
   const summary = truncateUtf8(rawSummary, MAX_SUMMARY_BYTES);
 
   const details: string[] = [];
-  if (activeRules.length <= MAX_DETAILS_COUNT) {
-    for (const rule of activeRules) {
+  if (normalized.length <= MAX_DETAILS_COUNT) {
+    for (const rule of normalized) {
       const line = truncateUtf8(formatRule(rule), MAX_DETAIL_BYTES);
       if (line) details.push(line);
     }
   } else {
     const visibleCount = MAX_DETAILS_COUNT - 1;
     for (let i = 0; i < visibleCount; i++) {
-      const line = truncateUtf8(formatRule(activeRules[i]!), MAX_DETAIL_BYTES);
+      const line = truncateUtf8(formatRule(normalized[i]!), MAX_DETAIL_BYTES);
       if (line) details.push(line);
     }
-    const remaining = activeRules.length - visibleCount;
+    const remaining = normalized.length - visibleCount;
     const moreText = options.formatMoreRules
       ? options.formatMoreRules(remaining)
       : `+${remaining} more rules`;
@@ -779,7 +1545,7 @@ export function buildLeaseRequest(
     capability: 'keyMapping',
     summary,
     details,
-    scopeDigest: computeScopeDigest(activeRules),
+    scopeDigest: computeScopeDigest(normalized),
   };
 }
 
@@ -790,48 +1556,109 @@ export function generateRuleId(): string {
   return `km-${Date.now().toString(36)}-${idCounter.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function parseConditionFields(record: Record<string, unknown>): KeyMappingAppCondition {
+  const out: { frontmostApplicationIf?: readonly string[]; frontmostApplicationUnless?: readonly string[] } = {};
+  if (Array.isArray(record.frontmostApplicationIf)) {
+    const res = normalizeBundleIdList(record.frontmostApplicationIf as string[]);
+    if (res.ok && res.list.length > 0) out.frontmostApplicationIf = res.list;
+  }
+  if (Array.isArray(record.frontmostApplicationUnless)) {
+    const res = normalizeBundleIdList(record.frontmostApplicationUnless as string[]);
+    if (res.ok && res.list.length > 0) out.frontmostApplicationUnless = res.list;
+  }
+  return out;
+}
+
+function parseStoredRuleEntry(entry: Record<string, unknown>): RuleSpec | null {
+  const kind = entry.kind === 'modifier' || entry.kind === 'tapHold' || entry.kind === 'chord'
+    ? entry.kind
+    : 'chord';
+  const cond = parseConditionFields(entry);
+
+  if (kind === 'chord') {
+    const fromKey = typeof entry.fromKey === 'number' ? entry.fromKey : -1;
+    const fromModifiers = typeof entry.fromModifiers === 'number' ? entry.fromModifiers : -1;
+    const toKey = typeof entry.toKey === 'number' ? entry.toKey : -1;
+    const toModifiers = typeof entry.toModifiers === 'number' ? entry.toModifiers : -1;
+    const spec: ChordRuleSpec = { kind: 'chord', fromKey, fromModifiers, toKey, toModifiers, ...cond };
+    return validateSingleRule(spec).ok ? spec : null;
+  }
+
+  if (kind === 'modifier') {
+    const fromKey = typeof entry.fromKey === 'number' ? entry.fromKey : -1;
+    const toKey = typeof entry.toKey === 'number' ? entry.toKey : -1;
+    const spec: ModifierRemapSpec = { kind: 'modifier', fromKey, toKey, ...cond };
+    return validateSingleRule(spec).ok ? spec : null;
+  }
+
+  const fromKey = typeof entry.fromKey === 'number' ? entry.fromKey : -1;
+  let toIfAlone: KeyMappingKeyAction | undefined;
+  if (entry.toIfAlone && typeof entry.toIfAlone === 'object') {
+    const aloneRec = entry.toIfAlone as Record<string, unknown>;
+    if (typeof aloneRec.key === 'number') {
+      const mods = typeof aloneRec.modifiers === 'number' ? aloneRec.modifiers : 0;
+      toIfAlone = mods > 0 ? { key: aloneRec.key, modifiers: mods } : { key: aloneRec.key };
+    }
+  }
+  const toWhileHeld = typeof entry.toWhileHeld === 'number' ? entry.toWhileHeld : undefined;
+  const toWhileHeldKeys = Array.isArray(entry.toWhileHeldKeys)
+    ? entry.toWhileHeldKeys.filter((k): k is number => typeof k === 'number')
+    : undefined;
+  const aloneTimeoutMs = typeof entry.aloneTimeoutMs === 'number' ? entry.aloneTimeoutMs : undefined;
+
+  const spec: TapHoldRuleSpec = {
+    kind: 'tapHold',
+    fromKey,
+    ...(toIfAlone !== undefined ? { toIfAlone } : {}),
+    ...(toWhileHeld !== undefined ? { toWhileHeld } : {}),
+    ...(toWhileHeld === undefined && toWhileHeldKeys !== undefined
+      ? { toWhileHeldKeys: [...toWhileHeldKeys].sort((a, b) => a - b) }
+      : {}),
+    ...(aloneTimeoutMs !== undefined ? { aloneTimeoutMs } : {}),
+    ...cond,
+  };
+  return validateSingleRule(spec).ok ? spec : null;
+}
+
 /**
- * Parses persisted state from Storage, supporting both v2 structured rules
- * and graceful migration from legacy v1 equation-based rules.
+ * Parses persisted state from Storage, supporting:
+ * - v3 (v0.4.0): chord, modifier, tapHold rules + app conditions
+ * - v2 (v0.3.0): 100% lossless migration of structured chord rules
+ * - v1 (v0.2.0): graceful migration of legacy equation-based rules
  */
 export function parseStoredState(raw: string | null): StoredState {
-  if (!raw) return { version: 2, rules: [] };
+  if (!raw) return { version: 3, rules: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { version: 2, rules: [] };
+    return { version: 3, rules: [] };
   }
   if (!parsed || typeof parsed !== 'object') {
-    return { version: 2, rules: [] };
+    return { version: 3, rules: [] };
   }
   const record = parsed as Record<string, unknown>;
   const rawRules = Array.isArray(record.rules) ? record.rules : [];
   const rules: StoredRule[] = [];
-  const seenChords = new Set<string>();
+  const activeSpecs: RuleSpec[] = [];
 
-  if (record.version === 2) {
+  if (record.version === 3 || record.version === 2) {
     for (const entry of rawRules) {
       if (!entry || typeof entry !== 'object') continue;
       const r = entry as Record<string, unknown>;
-      const fromKey = typeof r.fromKey === 'number' ? r.fromKey : -1;
-      const fromModifiers = typeof r.fromModifiers === 'number' ? r.fromModifiers : -1;
-      const toKey = typeof r.toKey === 'number' ? r.toKey : -1;
-      const toModifiers = typeof r.toModifiers === 'number' ? r.toModifiers : -1;
+      const spec = parseStoredRuleEntry(r);
+      if (!spec) continue;
       const enabled = Boolean(r.enabled);
       const id = typeof r.id === 'string' && r.id.trim() ? r.id : generateRuleId();
-      const check = validateSingleRule({ fromKey, fromModifiers, toKey, toModifiers });
-      if (!check.ok) continue;
-      const ck = chordKey(fromKey, fromModifiers);
-      if (enabled && seenChords.has(ck)) {
-        rules.push({ id, fromKey, fromModifiers, toKey, toModifiers, enabled: false });
-        continue;
+      if (enabled && activeSpecs.some((existing) => rulesConflict(spec, existing))) {
+        rules.push({ ...spec, id, enabled: false });
+      } else {
+        if (enabled) activeSpecs.push(spec);
+        rules.push({ ...spec, id, enabled });
       }
-      if (enabled) seenChords.add(ck);
-      rules.push({ id, fromKey, fromModifiers, toKey, toModifiers, enabled });
       if (rules.length >= MAX_RULES) break;
     }
-    return { version: 2, rules };
+    return { version: 3, rules };
   }
 
   // Graceful v1 migration ({ version: 1, rules: [{ id, equation, enabled }] })
@@ -844,14 +1671,15 @@ export function parseStoredState(raw: string | null): StoredState {
       if (!parsedEq.ok) continue;
       const enabled = Boolean(r.enabled);
       const id = typeof r.id === 'string' && r.id.trim() ? r.id : generateRuleId();
-      const ck = chordKey(parsedEq.rule.fromKey, parsedEq.rule.fromModifiers);
-      if (enabled && seenChords.has(ck)) continue;
-      if (enabled) seenChords.add(ck);
-      rules.push({ id, ...parsedEq.rule, enabled });
+      if (enabled && activeSpecs.some((existing) => rulesConflict(parsedEq.rule, existing))) {
+        continue;
+      }
+      if (enabled) activeSpecs.push(parsedEq.rule);
+      rules.push({ ...parsedEq.rule, id, enabled });
       if (rules.length >= MAX_RULES) break;
     }
-    return { version: 2, rules };
+    return { version: 3, rules };
   }
 
-  return { version: 2, rules: [] };
+  return { version: 3, rules: [] };
 }

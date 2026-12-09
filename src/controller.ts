@@ -19,19 +19,26 @@
 
 import {
   buildLeaseRequest,
-  chordKey,
   compileActiveRules,
   computeScopeDigest,
   generateRuleId,
+  isPresetEnabled,
   MAX_RULES,
+  normalizeRuleInput,
   parseStoredState,
+  ruleCanonicalKey,
+  rulesConflict,
   validateSingleRule,
+  type KeyMappingModifierRemap,
   type KeyMappingRule,
+  type KeyMappingTapHoldRule,
+  type KeyPreset,
+  type RuleInput,
   type StoredRule,
   type StoredState,
 } from './keymap.ts';
 
-// Exact mirrors of packages/plugin-sdk/src/workbench.ts (Apache Maka PR #7673)
+// Exact mirrors of packages/plugin-sdk/src/workbench.ts (Apache Maka PR #7673 & PR #7724)
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 
 export type DesktopLeaseRevokeReason =
@@ -97,6 +104,7 @@ export interface DesktopLeasesApi {
 export type KeyMappingStatusCode =
   | 'inactive'
   | 'active'
+  | 'hidMappingUnavailable'
   | 'permissionRequired'
   | 'secureInput'
   | 'invalidRules'
@@ -111,11 +119,15 @@ export interface KeyMappingStatus {
   readonly error?: string;
 }
 
+export interface KeyMappingApplyRequest {
+  readonly leaseId: string;
+  readonly rules?: readonly KeyMappingRule[];
+  readonly modifierRemaps?: readonly KeyMappingModifierRemap[];
+  readonly tapHoldRules?: readonly KeyMappingTapHoldRule[];
+}
+
 export interface KeyMappingApi {
-  apply(request: {
-    readonly leaseId: string;
-    readonly rules: readonly KeyMappingRule[];
-  }): Promise<KeyMappingStatus>;
+  apply(request: KeyMappingApplyRequest): Promise<KeyMappingStatus>;
   status(): Promise<KeyMappingStatus>;
   deactivate(): Promise<KeyMappingStatus>;
 }
@@ -175,6 +187,17 @@ export interface PresetApplyResult {
   readonly skipped: number;
 }
 
+export interface PresetToggleResult {
+  readonly active: boolean;
+  readonly added: number;
+  readonly removed: number;
+  readonly disabledConflicts: number;
+}
+
+export function isRunningMappingStatus(status: KeyMappingStatusCode): boolean {
+  return status === 'active' || status === 'secureInput' || status === 'hidMappingUnavailable';
+}
+
 export function createKeyboardController(options: ControllerOptions) {
   const hasDesktopApis = Boolean(options.leases && options.keyMapping);
   const pollIntervalMs = options.pollIntervalMs ?? 1500;
@@ -213,8 +236,7 @@ export function createKeyboardController(options: ControllerOptions) {
   function recomputeDerived(next: ControllerState): ControllerState {
     const activeRules = next.rules.filter((r) => r.enabled);
     const currentScopeDigest = activeRules.length > 0 ? computeScopeDigest(activeRules) : null;
-    const isRunning =
-      next.mappingStatus.status === 'active' || next.mappingStatus.status === 'secureInput';
+    const isRunning = isRunningMappingStatus(next.mappingStatus.status);
     const needsReapply = Boolean(
       (next.leaseActive || isRunning) &&
         currentScopeDigest !== null &&
@@ -249,10 +271,7 @@ export function createKeyboardController(options: ControllerOptions) {
   }
 
   function syncPolling() {
-    const shouldPoll =
-      !disposed &&
-      hasDesktopApis &&
-      (state.mappingStatus.status === 'active' || state.mappingStatus.status === 'secureInput');
+    const shouldPoll = !disposed && hasDesktopApis && isRunningMappingStatus(state.mappingStatus.status);
     if (shouldPoll && pollHandle === null) {
       pollHandle = setIntervalFn(() => {
         void refreshStatus();
@@ -263,7 +282,7 @@ export function createKeyboardController(options: ControllerOptions) {
   }
 
   async function persistRules(rules: StoredRule[]): Promise<void> {
-    const payload: StoredState = { version: 2, rules };
+    const payload: StoredState = { version: 3, rules };
     const op = writeChain.then(() => options.storage.setItem(options.storageKey, JSON.stringify(payload)));
     writeChain = op.catch(() => {});
     await op;
@@ -306,8 +325,7 @@ export function createKeyboardController(options: ControllerOptions) {
       ]);
       if (disposed) return mappingStatus;
       const supported = Boolean(leaseStatus.supported && mappingStatus.supported);
-      const isRunning =
-        mappingStatus.status === 'active' || mappingStatus.status === 'secureInput';
+      const isRunning = isRunningMappingStatus(mappingStatus.status);
       update({
         supported,
         declared: leaseStatus.declared,
@@ -331,8 +349,6 @@ export function createKeyboardController(options: ControllerOptions) {
 
   function handleRevoked(event: DesktopLeaseRevokedEvent) {
     if (disposed || event.capability !== 'keyMapping') return;
-    // Ignore stale revocation events from an already-superseded lease when a newer
-    // lease has already replaced it.
     if (state.leaseId && event.leaseId !== state.leaseId && event.reason === 'superseded') {
       return;
     }
@@ -388,8 +404,8 @@ export function createKeyboardController(options: ControllerOptions) {
       return false;
     }
 
-    const requestPayload = buildLeaseRequest(compiled.rules, {
-      summaryText: options.formatSummary(compiled.rules.length),
+    const requestPayload = buildLeaseRequest(enabledRules, {
+      summaryText: options.formatSummary(compiled.totalCount),
       formatMoreRules: options.formatMoreRules,
     });
 
@@ -398,9 +414,6 @@ export function createKeyboardController(options: ControllerOptions) {
       let leaseId: string | null = null;
       let leaseScopeDigest: string | null = null;
 
-      // Reuse active lease ONLY when its scopeDigest matches the exact active rule set.
-      // Whenever rules changed, request a fresh lease for the new scopeDigest so the
-      // user explicitly approves the updated scope in Maka's native lease dialog.
       if (
         state.leaseActive &&
         state.leaseId &&
@@ -433,13 +446,18 @@ export function createKeyboardController(options: ControllerOptions) {
         leaseScopeDigest = leaseResult.lease.scopeDigest ?? requestPayload.scopeDigest;
       }
 
-      const applied = await options.keyMapping.apply({
+      // Build exact #7724 wire payload (omit empty optional arrays for v1 host compatibility)
+      const applyRequest: KeyMappingApplyRequest = {
         leaseId,
-        rules: compiled.rules,
-      });
+        ...(compiled.rules.length > 0 ? { rules: compiled.rules } : {}),
+        ...(compiled.modifierRemaps.length > 0 ? { modifierRemaps: compiled.modifierRemaps } : {}),
+        ...(compiled.tapHoldRules.length > 0 ? { tapHoldRules: compiled.tapHoldRules } : {}),
+      };
+
+      const applied = await options.keyMapping.apply(applyRequest);
       if (disposed) return false;
 
-      if (applied.status === 'active' || applied.status === 'secureInput') {
+      if (isRunningMappingStatus(applied.status)) {
         update({
           busy: false,
           supported: applied.supported,
@@ -453,7 +471,6 @@ export function createKeyboardController(options: ControllerOptions) {
         return true;
       }
 
-      // If rules were rejected by Rust, release the newly granted lease so no orphan lease remains.
       if (applied.status === 'invalidRules') {
         await options.leases.revoke(leaseId).catch(() => undefined);
       }
@@ -525,60 +542,45 @@ export function createKeyboardController(options: ControllerOptions) {
     await persistRules(nextRules);
     if (disposed) return;
     const enabledCount = nextRules.filter((r) => r.enabled).length;
-    const isRunning =
-      state.leaseActive ||
-      state.mappingStatus.status === 'active' ||
-      state.mappingStatus.status === 'secureInput';
+    const isRunning = state.leaseActive || isRunningMappingStatus(state.mappingStatus.status);
     if (enabledCount === 0 && isRunning) {
       await disable();
     }
   }
 
-  async function addRule(rule: KeyMappingRule, enabled = true): Promise<{ ok: boolean; error?: string }> {
+  async function addRule(input: RuleInput, enabled = true): Promise<{ ok: boolean; error?: string }> {
     if (state.rules.length >= MAX_RULES) {
-      const msg = `At most ${MAX_RULES} rules are allowed.`;
-      update({ error: msg });
-      return { ok: false, error: msg };
+      update({ error: 'tooMany' });
+      return { ok: false, error: 'tooMany' };
     }
+    const spec = normalizeRuleInput(input);
     const existingForCheck = enabled ? state.rules.filter((r) => r.enabled) : [];
-    const validation = validateSingleRule(rule, existingForCheck);
+    const validation = validateSingleRule(spec, existingForCheck);
     if (!validation.ok) {
       update({ error: validation.code });
       return { ok: false, error: validation.code };
     }
     const created: StoredRule = {
+      ...spec,
       id: generateRuleId(),
-      fromKey: rule.fromKey,
-      fromModifiers: rule.fromModifiers,
-      toKey: rule.toKey,
-      toModifiers: rule.toModifiers,
       enabled,
     };
     await commitRules([...state.rules, created]);
     return { ok: true };
   }
 
-  async function updateRule(id: string, rule: KeyMappingRule): Promise<{ ok: boolean; error?: string }> {
+  async function updateRule(id: string, input: RuleInput): Promise<{ ok: boolean; error?: string }> {
     const existing = state.rules.find((r) => r.id === id);
     if (!existing) return { ok: false, error: 'notFound' };
-    const peers = existing.enabled
-      ? state.rules.filter((r) => r.id !== id && r.enabled)
-      : [];
-    const validation = validateSingleRule(rule, peers);
+    const spec = normalizeRuleInput(input);
+    const peers = existing.enabled ? state.rules.filter((r) => r.id !== id && r.enabled) : [];
+    const validation = validateSingleRule(spec, peers);
     if (!validation.ok) {
       update({ error: validation.code });
       return { ok: false, error: validation.code };
     }
     const nextRules = state.rules.map((item) =>
-      item.id === id
-        ? {
-            ...item,
-            fromKey: rule.fromKey,
-            fromModifiers: rule.fromModifiers,
-            toKey: rule.toKey,
-            toModifiers: rule.toModifiers,
-          }
-        : item,
+      item.id === id ? { ...spec, id: item.id, enabled: item.enabled } : item,
     );
     await commitRules(nextRules);
     return { ok: true };
@@ -609,39 +611,92 @@ export function createKeyboardController(options: ControllerOptions) {
     await commitRules(nextRules);
   }
 
-  async function applyPreset(rules: readonly KeyMappingRule[]): Promise<PresetApplyResult> {
-    const existingChords = new Set(
-      state.rules.filter((r) => r.enabled).map((r) => chordKey(r.fromKey, r.fromModifiers)),
-    );
-    const nextRules = [...state.rules];
+  async function applyPreset(rules: readonly RuleInput[]): Promise<PresetApplyResult> {
+    const activePeers: StoredRule[] = state.rules.filter((r) => r.enabled);
+    const nextRules: StoredRule[] = [...state.rules];
     let added = 0;
     let skipped = 0;
-    for (const rule of rules) {
+    for (const input of rules) {
       if (nextRules.length >= MAX_RULES) {
         skipped += 1;
         continue;
       }
-      const ck = chordKey(rule.fromKey, rule.fromModifiers);
-      const validation = validateSingleRule(rule);
-      if (!validation.ok || existingChords.has(ck)) {
+      const spec = normalizeRuleInput(input);
+      const validation = validateSingleRule(spec, activePeers);
+      if (!validation.ok) {
         skipped += 1;
         continue;
       }
-      existingChords.add(ck);
-      nextRules.push({
+      const created: StoredRule = {
+        ...spec,
         id: generateRuleId(),
-        fromKey: rule.fromKey,
-        fromModifiers: rule.fromModifiers,
-        toKey: rule.toKey,
-        toModifiers: rule.toModifiers,
         enabled: true,
-      });
+      };
+      activePeers.push(created);
+      nextRules.push(created);
       added += 1;
     }
     if (added > 0) {
       await commitRules(nextRules);
     }
     return { added, skipped };
+  }
+
+  /**
+   * One-click toggle for a quick preset:
+   * - If currently enabled: removes exact preset-matching rules cleanly.
+   * - If currently off: disables any conflicting enabled rules (e.g. switching between
+   *   CapsLock Esc/Ctrl and CapsLock Esc/Hyper seamlessly), re-enables matching disabled
+   *   rules or adds missing ones.
+   */
+  async function togglePreset(preset: KeyPreset): Promise<PresetToggleResult> {
+    const presetKeys = new Set(preset.rules.map((r) => ruleCanonicalKey(r)));
+    if (isPresetEnabled(preset, state.rules)) {
+      const nextRules = state.rules.filter((r) => !presetKeys.has(ruleCanonicalKey(r)));
+      const removed = state.rules.length - nextRules.length;
+      if (removed > 0) {
+        await commitRules(nextRules);
+      }
+      return { active: false, added: 0, removed, disabledConflicts: 0 };
+    }
+
+    let disabledConflicts = 0;
+    const nextRules: StoredRule[] = state.rules.map((existing) => {
+      const key = ruleCanonicalKey(existing);
+      if (presetKeys.has(key)) {
+        return existing.enabled ? existing : { ...existing, enabled: true };
+      }
+      if (existing.enabled && preset.rules.some((pr) => rulesConflict(existing, pr))) {
+        disabledConflicts += 1;
+        return { ...existing, enabled: false };
+      }
+      return existing;
+    });
+
+    const existingKeys = new Set(nextRules.map((r) => ruleCanonicalKey(r)));
+    let added = 0;
+    for (const spec of preset.rules) {
+      const key = ruleCanonicalKey(spec);
+      if (existingKeys.has(key)) continue;
+      if (nextRules.length >= MAX_RULES) break;
+      const activePeers = nextRules.filter((r) => r.enabled);
+      if (!validateSingleRule(spec, activePeers).ok) continue;
+      nextRules.push({
+        ...spec,
+        id: generateRuleId(),
+        enabled: true,
+      });
+      existingKeys.add(key);
+      added += 1;
+    }
+
+    await commitRules(nextRules);
+    return {
+      active: isPresetEnabled(preset, nextRules),
+      added,
+      removed: 0,
+      disabledConflicts,
+    };
   }
 
   function clearNotice() {
@@ -682,6 +737,7 @@ export function createKeyboardController(options: ControllerOptions) {
     toggleRule,
     removeRule,
     applyPreset,
+    togglePreset,
     clearNotice,
     flush,
     dispose,

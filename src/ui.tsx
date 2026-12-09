@@ -19,7 +19,6 @@
 
 import {
   cleanup,
-  platform,
   Scroll,
   signal,
   Storage,
@@ -31,28 +30,52 @@ import {
 import { Button as BaseButton, Input } from 'nsh/base';
 import {
   createKeyboardController,
+  isRunningMappingStatus,
   type ControllerState,
-  type KeyMappingApi,
   type DesktopLeaseDeniedReason,
   type DesktopLeaseRevokeReason,
   type DesktopLeasesApi,
   type KeyboardController,
+  type KeyMappingApi,
 } from './controller';
 import {
   afterKeyword,
+  COMMON_APP_BUNDLES,
+  DEFAULT_ALONE_TIMEOUT_MS,
+  formatAppConditionSummary,
   formatChord,
   formatRule,
+  getKeySpec,
+  INDEPENDENT_MODIFIER_KEYS,
+  isPresetEnabled,
+  isValidBundleId,
+  KEY_CAPS_LOCK,
+  KEY_ESCAPE,
+  KEY_LEFT_COMMAND,
+  KEY_LEFT_CONTROL,
+  KEY_LEFT_OPTION,
+  KEY_LEFT_SHIFT,
   KEY_PRESETS,
+  MAX_ALONE_TIMEOUT_MS,
+  MAX_APP_CONDITIONS_PER_RULE,
   MAX_RULES,
+  MIN_ALONE_TIMEOUT_MS,
+  MOD_COMMAND,
   MOD_CONTROL,
+  MOD_HYPER,
+  MOD_OPTION,
+  MOD_SHIFT,
+  MODIFIER_AND_CAPSLOCK_KEYS,
   MODIFIER_OPTIONS,
   parseEquation,
   SUPPORTED_KEYS,
   toggleModifier,
   validateSingleRule,
+  type CommonAppBundle,
   type KeyCategory,
-  type KeyMappingRule,
   type KeyPreset,
+  type RuleKind,
+  type RuleSpec,
   type StoredRule,
   type SupportedKeySpec,
 } from './keymap';
@@ -65,6 +88,7 @@ import {
   IconButton,
   InlineCallout,
   lineWidth,
+  PILL,
   quietFocusStyle,
   radius,
   SectionCard,
@@ -110,12 +134,26 @@ type UiActivationContext = {
   };
 };
 
+type AppScopeMode = 'all' | 'if' | 'unless';
+
 type EditorDraft = {
   readonly id: string | null;
+  readonly kind: RuleKind;
   readonly fromKey: number;
   readonly fromModifiers: number;
   readonly toKey: number;
   readonly toModifiers: number;
+  readonly modFromKey: number;
+  readonly modToKey: number;
+  readonly tapHoldFromKey: number;
+  readonly heldUseHyper: boolean;
+  readonly heldKeys: readonly number[];
+  readonly hasTapAlone: boolean;
+  readonly aloneKey: number;
+  readonly aloneModifiers: number;
+  readonly aloneTimeoutText: string;
+  readonly appScopeMode: AppScopeMode;
+  readonly appBundleIds: readonly string[];
 };
 
 const STORAGE_KEY = 'maka.keyboard.rules';
@@ -124,21 +162,216 @@ const LAUNCHER_BASE_KEYWORDS = [
   'keymap',
   'keyboard',
   'shortcut',
+  'capslock',
+  'karabiner',
   '改键',
   '改鍵',
   '键位映射',
   '鍵位映射',
 ];
 
-const KEY_CATEGORIES: readonly { readonly id: KeyCategory; readonly titleKey: string }[] = [
+const REGULAR_CATEGORIES: readonly { readonly id: KeyCategory; readonly titleKey: string }[] = [
   { id: 'letters', titleKey: 'Letters' },
   { id: 'digits', titleKey: 'Digits' },
   { id: 'editing', titleKey: 'Editing' },
   { id: 'arrows', titleKey: 'Arrows' },
+  { id: 'function', titleKey: 'Function' },
 ];
 
-function keysForCategory(category: KeyCategory): readonly SupportedKeySpec[] {
-  return SUPPORTED_KEYS.filter((k) => k.category === category);
+const ALL_CATEGORIES: readonly { readonly id: KeyCategory; readonly titleKey: string }[] = [
+  { id: 'modifiers', titleKey: 'Modifiers & Caps' },
+  ...REGULAR_CATEGORIES,
+];
+
+const RULE_TYPE_OPTIONS: readonly { readonly kind: RuleKind; readonly titleKey: string }[] = [
+  { kind: 'tapHold', titleKey: 'Tap-Hold' },
+  { kind: 'modifier', titleKey: 'Modifier' },
+  { kind: 'chord', titleKey: 'Shortcut' },
+];
+
+const APP_SCOPE_OPTIONS: readonly { readonly mode: AppScopeMode; readonly titleKey: string }[] = [
+  { mode: 'all', titleKey: 'All apps' },
+  { mode: 'if', titleKey: 'Only in selected apps' },
+  { mode: 'unless', titleKey: 'Except in selected apps' },
+];
+
+const TIMEOUT_PRESETS = [150, 200, 250, 350, 500] as const;
+const KARABINER_PRESETS = KEY_PRESETS.filter((p) => p.group === 'karabiner');
+const SHORTCUT_PRESETS = KEY_PRESETS.filter((p) => p.group === 'shortcuts');
+
+function keysForCategory(
+  category: KeyCategory,
+  excludeCapsLock = false,
+): readonly SupportedKeySpec[] {
+  return SUPPORTED_KEYS.filter(
+    (k) => k.category === category && (!excludeCapsLock || k.code !== KEY_CAPS_LOCK),
+  );
+}
+
+function defaultEditorDraft(): EditorDraft {
+  return {
+    id: null,
+    kind: 'tapHold',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x7d,
+    toModifiers: 0,
+    modFromKey: KEY_CAPS_LOCK,
+    modToKey: KEY_LEFT_CONTROL,
+    tapHoldFromKey: KEY_CAPS_LOCK,
+    heldUseHyper: false,
+    heldKeys: [KEY_LEFT_CONTROL],
+    hasTapAlone: true,
+    aloneKey: KEY_ESCAPE,
+    aloneModifiers: 0,
+    aloneTimeoutText: String(DEFAULT_ALONE_TIMEOUT_MS),
+    appScopeMode: 'all',
+    appBundleIds: [],
+  };
+}
+
+function draftFromStoredRule(rule: StoredRule): EditorDraft {
+  const base = defaultEditorDraft();
+  const hasUnless = Boolean(rule.frontmostApplicationUnless && rule.frontmostApplicationUnless.length > 0);
+  const hasIf = Boolean(rule.frontmostApplicationIf && rule.frontmostApplicationIf.length > 0);
+  const appScopeMode: AppScopeMode = hasUnless ? 'unless' : hasIf ? 'if' : 'all';
+  const appBundleIds = hasUnless
+    ? [...rule.frontmostApplicationUnless!]
+    : hasIf
+      ? [...rule.frontmostApplicationIf!]
+      : [];
+
+  if (rule.kind === 'chord') {
+    return {
+      ...base,
+      id: rule.id,
+      kind: 'chord',
+      fromKey: rule.fromKey,
+      fromModifiers: rule.fromModifiers,
+      toKey: rule.toKey,
+      toModifiers: rule.toModifiers,
+      appScopeMode,
+      appBundleIds,
+    };
+  }
+  if (rule.kind === 'modifier') {
+    return {
+      ...base,
+      id: rule.id,
+      kind: 'modifier',
+      modFromKey: rule.fromKey,
+      modToKey: rule.toKey,
+      appScopeMode,
+      appBundleIds,
+    };
+  }
+  const heldUseHyper = rule.toWhileHeld === MOD_HYPER;
+  let heldKeys: number[] = [KEY_LEFT_CONTROL];
+  if (rule.toWhileHeldKeys && rule.toWhileHeldKeys.length > 0) {
+    heldKeys = [...rule.toWhileHeldKeys];
+  } else if (rule.toWhileHeld !== undefined) {
+    const derived: number[] = [];
+    if (rule.toWhileHeld & MOD_CONTROL) derived.push(KEY_LEFT_CONTROL);
+    if (rule.toWhileHeld & MOD_OPTION) derived.push(KEY_LEFT_OPTION);
+    if (rule.toWhileHeld & MOD_SHIFT) derived.push(KEY_LEFT_SHIFT);
+    if (rule.toWhileHeld & MOD_COMMAND) derived.push(KEY_LEFT_COMMAND);
+    heldKeys = derived.length > 0 ? derived : [KEY_LEFT_CONTROL];
+  }
+  return {
+    ...base,
+    id: rule.id,
+    kind: 'tapHold',
+    tapHoldFromKey: rule.fromKey,
+    heldUseHyper,
+    heldKeys,
+    hasTapAlone: Boolean(rule.toIfAlone),
+    aloneKey: rule.toIfAlone?.key ?? KEY_ESCAPE,
+    aloneModifiers: rule.toIfAlone?.modifiers ?? 0,
+    aloneTimeoutText: String(rule.aloneTimeoutMs ?? DEFAULT_ALONE_TIMEOUT_MS),
+    appScopeMode,
+    appBundleIds,
+  };
+}
+
+function buildRuleSpecFromDraft(
+  draft: EditorDraft,
+): { readonly ok: true; readonly spec: RuleSpec } | { readonly ok: false; readonly error: string } {
+  const cond: {
+    frontmostApplicationIf?: readonly string[];
+    frontmostApplicationUnless?: readonly string[];
+  } = {};
+  if (draft.appScopeMode === 'if') {
+    if (draft.appBundleIds.length === 0) {
+      return { ok: false, error: 'appScope.emptyWarning' };
+    }
+    cond.frontmostApplicationIf = [...draft.appBundleIds];
+  } else if (draft.appScopeMode === 'unless') {
+    if (draft.appBundleIds.length === 0) {
+      return { ok: false, error: 'appScope.emptyWarning' };
+    }
+    cond.frontmostApplicationUnless = [...draft.appBundleIds];
+  }
+
+  if (draft.kind === 'chord') {
+    return {
+      ok: true,
+      spec: {
+        kind: 'chord',
+        fromKey: draft.fromKey,
+        fromModifiers: draft.fromModifiers,
+        toKey: draft.toKey,
+        toModifiers: draft.toModifiers,
+        ...cond,
+      },
+    };
+  }
+
+  if (draft.kind === 'modifier') {
+    return {
+      ok: true,
+      spec: {
+        kind: 'modifier',
+        fromKey: draft.modFromKey,
+        toKey: draft.modToKey,
+        ...cond,
+      },
+    };
+  }
+
+  const trimmedTimeout = draft.aloneTimeoutText.trim();
+  const parsedTimeout = /^\d+$/.test(trimmedTimeout) ? Number(trimmedTimeout) : NaN;
+  if (
+    !Number.isInteger(parsedTimeout) ||
+    parsedTimeout < MIN_ALONE_TIMEOUT_MS ||
+    parsedTimeout > MAX_ALONE_TIMEOUT_MS
+  ) {
+    return { ok: false, error: 'invalidAloneTimeout' };
+  }
+
+  if (!draft.heldUseHyper && draft.heldKeys.length === 0) {
+    return { ok: false, error: 'invalidHeldModifiers' };
+  }
+
+  return {
+    ok: true,
+    spec: {
+      kind: 'tapHold',
+      fromKey: draft.tapHoldFromKey,
+      ...(draft.hasTapAlone
+        ? {
+            toIfAlone:
+              draft.aloneModifiers > 0
+                ? { key: draft.aloneKey, modifiers: draft.aloneModifiers }
+                : { key: draft.aloneKey },
+          }
+        : {}),
+      ...(draft.heldUseHyper
+        ? { toWhileHeld: MOD_HYPER }
+        : { toWhileHeldKeys: [...draft.heldKeys].sort((a, b) => a - b) }),
+      aloneTimeoutMs: parsedTimeout,
+      ...cond,
+    },
+  };
 }
 
 function revokeMessage(reason: DesktopLeaseRevokeReason): string {
@@ -179,12 +412,49 @@ function localizedRuleError(code: string): string {
       return tr('err.selfLoop');
     case 'duplicateChord':
       return tr('err.duplicateChord');
+    case 'duplicateRule':
+      return tr('err.duplicateRule');
+    case 'conflictingRule':
+      return tr('err.conflictingRule');
+    case 'modifierKeyInChord':
+      return tr('err.modifierKeyInChord');
+    case 'invalidModifierFromKey':
+      return tr('err.invalidModifierFromKey');
+    case 'capsLockAsTarget':
+      return tr('err.capsLockAsTarget');
+    case 'invalidHeldModifiers':
+      return tr('err.invalidHeldModifiers');
+    case 'duplicateHeldKey':
+      return tr('err.duplicateHeldKey');
+    case 'invalidAloneKey':
+      return tr('err.invalidAloneKey');
+    case 'invalidAloneModifiers':
+      return tr('err.invalidAloneModifiers');
+    case 'invalidAloneTimeout':
+      return tr('err.invalidAloneTimeout');
+    case 'tooManyAppConditions':
+      return tr('err.tooManyAppConditions');
+    case 'invalidBundleId':
+      return tr('err.invalidBundleId');
+    case 'appScope.emptyWarning':
+      return tr('appScope.emptyWarning');
     case 'tooMany':
       return tr('err.tooMany', { max: MAX_RULES });
     case 'empty':
       return tr('err.empty');
     default:
       return code;
+  }
+}
+
+function ruleKindLabel(kind: RuleKind): string {
+  switch (kind) {
+    case 'tapHold':
+      return tr('Tap-Hold');
+    case 'modifier':
+      return tr('Modifier');
+    default:
+      return tr('Shortcut');
   }
 }
 
@@ -205,6 +475,14 @@ function statusBadgeMeta(state: ControllerState): {
         tone: 'warning',
         label: tr('Paused for Secure Input'),
         description: tr('status.secureInputDesc'),
+      };
+    case 'hidMappingUnavailable':
+      return {
+        tone: 'warning',
+        label: tr('Caps Lock mapping unavailable'),
+        description: state.mappingStatus.error
+          ? tr('status.hidMappingUnavailableDesc') + ' (' + state.mappingStatus.error + ')'
+          : tr('status.hidMappingUnavailableDesc'),
       };
     case 'permissionRequired':
       return {
@@ -239,6 +517,144 @@ function statusBadgeMeta(state: ControllerState): {
   }
 }
 
+function KeyGridPicker(props: {
+  title: string;
+  keyCode: () => number;
+  allowModifiers: boolean;
+  excludeCapsLock?: boolean;
+  onSelect(nextKey: number): void;
+}) {
+  const categories = props.allowModifiers ? ALL_CATEGORIES : REGULAR_CATEGORIES;
+  const initialCategory = (): KeyCategory => {
+    const spec = getKeySpec(props.keyCode());
+    if (spec && (props.allowModifiers || spec.category !== 'modifiers')) {
+      return spec.category;
+    }
+    return categories[0]!.id;
+  };
+  const category = signal<KeyCategory>(initialCategory());
+  const currentLabel = () => getKeySpec(props.keyCode())?.label ?? '#' + String(props.keyCode());
+
+  return (
+    <View
+      style={{
+        padding: 10,
+        borderRadius: radius(8),
+        backgroundColor: C.panel,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        gap: 8,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: fontSizes.small,
+            fontWeight: fontWeights.semibold,
+            color: C.text,
+          }}
+        >
+          {props.title}
+        </Text>
+        <Text
+          style={{
+            fontSize: fontSizes.small,
+            fontWeight: fontWeights.medium,
+            color: C.accent,
+          }}
+        >
+          {currentLabel()}
+        </Text>
+      </View>
+
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+        <Each of={categories} key={(cat: (typeof categories)[number]) => cat.id}>
+          {(cat) => {
+            const active = () => category() === cat().id;
+            return (
+              <BaseButton
+                selected={active()}
+                onPress={() => category.set(cat().id)}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(5),
+                  backgroundColor: active() ? C.selected : 'transparent',
+                  borderWidth: lineWidth(),
+                  borderColor: active() ? C.accent : C.lineSoft,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                hoverStyle={{ backgroundColor: C.hover }}
+                focusVisibleStyle={quietFocusStyle()}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    color: active() ? C.accent : C.secondary,
+                    fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                  }}
+                >
+                  {tr(cat().titleKey)}
+                </Text>
+              </BaseButton>
+            );
+          }}
+        </Each>
+      </View>
+
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+        <Each
+          of={keysForCategory(category(), Boolean(props.excludeCapsLock))}
+          key={(k: SupportedKeySpec) => String(k.code)}
+        >
+          {(spec) => {
+            const selected = () => props.keyCode() === spec().code;
+            return (
+              <BaseButton
+                selected={selected()}
+                accessibilityLabel={props.title + ' ' + spec().label}
+                onPress={() => props.onSelect(spec().code)}
+                style={{
+                  minWidth: 32,
+                  height: 26,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(5),
+                  backgroundColor: selected() ? C.selected : C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: selected() ? C.accent : C.lineSoft,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                hoverStyle={{ backgroundColor: C.hover }}
+                activeStyle={{ backgroundColor: C.active }}
+                focusVisibleStyle={quietFocusStyle()}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    fontWeight: selected() ? fontWeights.semibold : fontWeights.regular,
+                    color: selected() ? C.accent : C.text,
+                  }}
+                >
+                  {spec().label}
+                </Text>
+              </BaseButton>
+            );
+          }}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
 function ChordPicker(props: {
   title: string;
   keyCode: () => number;
@@ -246,8 +662,8 @@ function ChordPicker(props: {
   onChange(nextKey: number, nextModifiers: number): void;
 }) {
   const initialCategory = (): KeyCategory => {
-    const found = SUPPORTED_KEYS.find((k) => k.code === props.keyCode());
-    return found?.category ?? 'letters';
+    const found = getKeySpec(props.keyCode());
+    return found && found.category !== 'modifiers' ? found.category : 'letters';
   };
   const category = signal<KeyCategory>(initialCategory());
 
@@ -297,9 +713,9 @@ function ChordPicker(props: {
             const checked = () => (props.modifiers() & mod().bit) !== 0;
             return (
               <ToggleChip
-                accessibilityLabel={`${props.title} ${mod().name}`}
+                accessibilityLabel={props.title + ' ' + mod().name}
                 checked={checked()}
-                label={`${mod().symbol} ${mod().name}`}
+                label={mod().symbol + ' ' + mod().name}
                 onChange={() =>
                   props.onChange(props.keyCode(), toggleModifier(props.modifiers(), mod().bit))
                 }
@@ -311,7 +727,7 @@ function ChordPicker(props: {
 
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
         <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>{tr('Key')}</Text>
-        <Each of={KEY_CATEGORIES} key={(cat: (typeof KEY_CATEGORIES)[number]) => cat.id}>
+        <Each of={REGULAR_CATEGORIES} key={(cat: (typeof REGULAR_CATEGORIES)[number]) => cat.id}>
           {(cat) => {
             const active = () => category() === cat().id;
             return (
@@ -353,7 +769,7 @@ function ChordPicker(props: {
             return (
               <BaseButton
                 selected={selected()}
-                accessibilityLabel={`${props.title} ${spec().label}`}
+                accessibilityLabel={props.title + ' ' + spec().label}
                 onPress={() => props.onChange(spec().code, props.modifiers())}
                 style={{
                   minWidth: 32,
@@ -388,6 +804,169 @@ function ChordPicker(props: {
   );
 }
 
+function AppScopeEditor(props: {
+  mode: () => AppScopeMode;
+  bundleIds: () => readonly string[];
+  onChangeMode(next: AppScopeMode): void;
+  onChangeBundleIds(next: readonly string[]): void;
+}) {
+  const customInput = signal('');
+  const bundleError = signal('');
+
+  const hasBundle = (id: string) =>
+    props.bundleIds().some((entry) => entry.toLowerCase() === id.toLowerCase());
+
+  const toggleBundle = (bundleId: string) => {
+    bundleError.set('');
+    const lower = bundleId.toLowerCase();
+    if (hasBundle(lower)) {
+      props.onChangeBundleIds(props.bundleIds().filter((b) => b.toLowerCase() !== lower));
+      return;
+    }
+    if (props.bundleIds().length >= MAX_APP_CONDITIONS_PER_RULE) {
+      bundleError.set(tr('err.tooManyAppConditions'));
+      return;
+    }
+    props.onChangeBundleIds([...props.bundleIds(), bundleId]);
+  };
+
+  const addCustomBundle = () => {
+    const trimmed = customInput().trim();
+    if (!trimmed) return;
+    if (!isValidBundleId(trimmed)) {
+      bundleError.set(tr('err.invalidBundleId'));
+      return;
+    }
+    if (hasBundle(trimmed)) {
+      customInput.set('');
+      bundleError.set('');
+      return;
+    }
+    if (props.bundleIds().length >= MAX_APP_CONDITIONS_PER_RULE) {
+      bundleError.set(tr('err.tooManyAppConditions'));
+      return;
+    }
+    props.onChangeBundleIds([...props.bundleIds(), trimmed]);
+    customInput.set('');
+    bundleError.set('');
+  };
+
+  const customAddedBundles = () =>
+    props
+      .bundleIds()
+      .filter(
+        (id) => !COMMON_APP_BUNDLES.some((c) => c.bundleId.toLowerCase() === id.toLowerCase()),
+      );
+
+  return (
+    <View
+      style={{
+        padding: 10,
+        borderRadius: radius(8),
+        backgroundColor: C.panel,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        gap: 8,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: fontSizes.small,
+          fontWeight: fontWeights.semibold,
+          color: C.text,
+        }}
+      >
+        {tr('App scope')}
+      </Text>
+
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+        <Each of={APP_SCOPE_OPTIONS} key={(opt: (typeof APP_SCOPE_OPTIONS)[number]) => opt.mode}>
+          {(opt) => {
+            const active = () => props.mode() === opt().mode;
+            return (
+              <ToggleChip
+                accessibilityLabel={tr(opt().titleKey)}
+                checked={active()}
+                label={tr(opt().titleKey)}
+                onChange={() => {
+                  bundleError.set('');
+                  props.onChangeMode(opt().mode);
+                }}
+              />
+            );
+          }}
+        </Each>
+      </View>
+
+      <If when={props.mode() !== 'all'}>
+        <View style={{ gap: 8 }}>
+          <View style={{ gap: 5 }}>
+            <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+              {tr('Common macOS apps')}
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <Each of={COMMON_APP_BUNDLES} key={(app: CommonAppBundle) => app.bundleId}>
+                {(app) => (
+                  <ToggleChip
+                    accessibilityLabel={app().name + ' (' + app().bundleId + ')'}
+                    checked={hasBundle(app().bundleId)}
+                    label={app().name}
+                    onChange={() => toggleBundle(app().bundleId)}
+                  />
+                )}
+              </Each>
+            </View>
+          </View>
+
+          <If when={customAddedBundles().length > 0}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <Each of={customAddedBundles()} key={(id: string) => id.toLowerCase()}>
+                {(id) => (
+                  <ToggleChip
+                    accessibilityLabel={tr('Delete') + ' ' + id()}
+                    checked={true}
+                    label={id() + ' ×'}
+                    onChange={() => toggleBundle(id())}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <View style={{ gap: 4 }}>
+            <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+              {tr('Custom app bundle ID')}
+            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Input
+                  value={customInput()}
+                  placeholder={tr('bundleId.placeholder')}
+                  onChange={(val: string) => {
+                    customInput.set(val);
+                    if (bundleError()) bundleError.set('');
+                  }}
+                  onSubmit={addCustomBundle}
+                />
+              </View>
+              <ActionButton
+                label={tr('Add app')}
+                icon="plus"
+                disabled={!customInput().trim()}
+                onPress={addCustomBundle}
+              />
+            </View>
+          </View>
+
+          <If when={Boolean(bundleError())}>
+            <Text style={{ fontSize: fontSizes.caption, color: C.danger }}>{bundleError()}</Text>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 function KeyboardSettings(props: {
   snapshot: Signal<ControllerState>;
   controller: KeyboardController;
@@ -399,31 +978,18 @@ function KeyboardSettings(props: {
 
   const state = () => props.snapshot();
   const enabledCount = () => state().rules.filter((r) => r.enabled).length;
-  const isRunning = () =>
-    state().mappingStatus.status === 'active' || state().mappingStatus.status === 'secureInput';
+  const isRunning = () => isRunningMappingStatus(state().mappingStatus.status);
 
   const openAdd = () => {
     editorError.set('');
     equationText.set('');
-    editor.set({
-      id: null,
-      fromKey: 0x26, // J
-      fromModifiers: MOD_CONTROL,
-      toKey: 0x7d, // Down
-      toModifiers: 0,
-    });
+    editor.set(defaultEditorDraft());
   };
 
   const openEdit = (rule: StoredRule) => {
     editorError.set('');
-    equationText.set(formatRule(rule));
-    editor.set({
-      id: rule.id,
-      fromKey: rule.fromKey,
-      fromModifiers: rule.fromModifiers,
-      toKey: rule.toKey,
-      toModifiers: rule.toModifiers,
-    });
+    equationText.set(rule.kind === 'chord' ? formatRule(rule) : '');
+    editor.set(draftFromStoredRule(rule));
   };
 
   const applyEquationInput = () => {
@@ -443,61 +1009,111 @@ function KeyboardSettings(props: {
     const current = editor();
     if (!current) return;
     editorError.set('');
-    editor.set({
-      ...current,
-      fromKey: parsed.rule.fromKey,
-      fromModifiers: parsed.rule.fromModifiers,
-      toKey: parsed.rule.toKey,
-      toModifiers: parsed.rule.toModifiers,
-    });
+    if (parsed.rule.kind === 'modifier') {
+      editor.set({
+        ...current,
+        kind: 'modifier',
+        modFromKey: parsed.rule.fromKey,
+        modToKey: parsed.rule.toKey,
+      });
+    } else {
+      editor.set({
+        ...current,
+        kind: 'chord',
+        fromKey: parsed.rule.fromKey,
+        fromModifiers: parsed.rule.fromModifiers,
+        toKey: parsed.rule.toKey,
+        toModifiers: parsed.rule.toModifiers,
+      });
+    }
+  };
+
+  const draftPreview = (): string => {
+    const current = editor();
+    if (!current) return '';
+    const built = buildRuleSpecFromDraft(current);
+    if (!built.ok) return '—';
+    return formatRule(built.spec);
   };
 
   const draftValidationError = (): string => {
     const current = editor();
     if (!current) return '';
-    const peers = state().rules.filter((r) => r.enabled && r.id !== current.id);
-    const check = validateSingleRule(current, peers);
+    const built = buildRuleSpecFromDraft(current);
+    if (!built.ok) return localizedRuleError(built.error);
+    const editingRule = current.id ? state().rules.find((r) => r.id === current.id) : undefined;
+    const peers =
+      editingRule && !editingRule.enabled
+        ? []
+        : state().rules.filter((r) => r.enabled && r.id !== current.id);
+    const check = validateSingleRule(built.spec, peers);
     return check.ok ? '' : localizedRuleError(check.code);
   };
 
   const saveEditor = async () => {
     const current = editor();
     if (!current) return;
-    const rule: KeyMappingRule = {
-      fromKey: current.fromKey,
-      fromModifiers: current.fromModifiers,
-      toKey: current.toKey,
-      toModifiers: current.toModifiers,
-    };
+    const built = buildRuleSpecFromDraft(current);
+    if (!built.ok) {
+      editorError.set(localizedRuleError(built.error));
+      return;
+    }
     const res = current.id
-      ? await props.controller.updateRule(current.id, rule)
-      : await props.controller.addRule(rule, true);
+      ? await props.controller.updateRule(current.id, built.spec)
+      : await props.controller.addRule(built.spec, true);
     if (!res.ok) {
       editorError.set(localizedRuleError(res.error ?? ''));
       return;
     }
+    const wasEdit = Boolean(current.id);
     editor.set(null);
     editorError.set('');
-    feedback.set(tr('Rule added: {rule}', { rule: formatRule(rule) }));
+    feedback.set(
+      tr(wasEdit ? 'Rule saved: {rule}' : 'Rule added: {rule}', {
+        rule: formatRule(built.spec),
+      }),
+    );
   };
 
-  const applyPreset = async (preset: KeyPreset) => {
-    const res = await props.controller.applyPreset(preset.rules);
-    if (res.added > 0) {
-      feedback.set(tr('preset.added', { added: res.added }));
+  const handleTogglePreset = async (preset: KeyPreset) => {
+    const res = await props.controller.togglePreset(preset);
+    if (!res.active) {
+      feedback.set(tr('preset.disabled'));
+    } else if (res.disabledConflicts > 0) {
+      feedback.set(tr('preset.switched', { count: res.disabledConflicts }));
     } else {
-      feedback.set(tr('preset.allExist'));
+      feedback.set(tr('preset.enabled'));
     }
   };
 
+  const toggleHeldKey = (code: number) => {
+    const cur = editor();
+    if (!cur) return;
+    if (cur.heldUseHyper) {
+      editor.set({ ...cur, heldUseHyper: false, heldKeys: [code] });
+      editorError.set('');
+      return;
+    }
+    const exists = cur.heldKeys.includes(code);
+    const next = exists ? cur.heldKeys.filter((k) => k !== code) : [...cur.heldKeys, code];
+    editor.set({ ...cur, heldUseHyper: false, heldKeys: next });
+    editorError.set('');
+  };
+
   const meta = () => statusBadgeMeta(state());
+
+  const ruleAppSummary = (rule: StoredRule): string =>
+    formatAppConditionSummary(rule, {
+      onlyIn: (apps) => tr('appScope.onlyIn', { apps }),
+      exceptIn: (apps) => tr('appScope.exceptIn', { apps }),
+    });
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll style={{ flex: 1, minHeight: 0 }}>
         <View
           style={{
-            maxWidth: 680,
+            maxWidth: 700,
             width: '100%',
             alignSelf: 'center',
             paddingHorizontal: 20,
@@ -618,7 +1234,122 @@ function KeyboardSettings(props: {
             </If>
           </SectionCard>
 
-          {/* Rules Section */}
+          {/* Quick Presets Section */}
+          <SectionCard title={tr('Quick Presets')}>
+            <View style={{ gap: 10 }}>
+              <View style={{ gap: 6 }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    fontWeight: fontWeights.semibold,
+                    color: C.muted,
+                  }}
+                >
+                  {tr('Karabiner-style Presets')}
+                </Text>
+                <Each of={KARABINER_PRESETS} key={(preset: KeyPreset) => preset.id}>
+                  {(preset) => {
+                    const active = () => isPresetEnabled(preset(), state().rules);
+                    return (
+                      <View
+                        style={{
+                          paddingVertical: 7,
+                          paddingHorizontal: 10,
+                          borderRadius: radius(8),
+                          backgroundColor: C.panel,
+                          borderWidth: lineWidth(),
+                          borderColor: active() ? C.accent : C.lineSoft,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text
+                            style={{
+                              fontSize: fontSizes.small,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                            }}
+                          >
+                            {tr(preset().titleKey)}
+                          </Text>
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr(preset().descriptionKey)}
+                          </Text>
+                        </View>
+                        <ToggleChip
+                          accessibilityLabel={tr(preset().titleKey)}
+                          checked={active()}
+                          label={active() ? tr('On') : tr('Off')}
+                          disabled={state().busy || (!active() && state().rules.length >= MAX_RULES)}
+                          onChange={() => void handleTogglePreset(preset())}
+                        />
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    fontWeight: fontWeights.semibold,
+                    color: C.muted,
+                  }}
+                >
+                  {tr('Shortcut Presets')}
+                </Text>
+                <Each of={SHORTCUT_PRESETS} key={(preset: KeyPreset) => preset.id}>
+                  {(preset) => {
+                    const active = () => isPresetEnabled(preset(), state().rules);
+                    return (
+                      <View
+                        style={{
+                          paddingVertical: 7,
+                          paddingHorizontal: 10,
+                          borderRadius: radius(8),
+                          backgroundColor: C.panel,
+                          borderWidth: lineWidth(),
+                          borderColor: active() ? C.accent : C.lineSoft,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text
+                            style={{
+                              fontSize: fontSizes.small,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                            }}
+                          >
+                            {tr(preset().titleKey)}
+                          </Text>
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr(preset().descriptionKey)}
+                          </Text>
+                        </View>
+                        <ToggleChip
+                          accessibilityLabel={tr(preset().titleKey)}
+                          checked={active()}
+                          label={active() ? tr('On') : tr('Off')}
+                          disabled={state().busy || (!active() && state().rules.length >= MAX_RULES)}
+                          onChange={() => void handleTogglePreset(preset())}
+                        />
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+          </SectionCard>
+
+          {/* Custom Rules & Editor Section */}
           <SectionCard
             title={tr('Rules ({enabled}/{max})', { enabled: enabledCount(), max: MAX_RULES })}
             trailing={
@@ -633,7 +1364,7 @@ function KeyboardSettings(props: {
             <If when={editor() !== null}>
               <View
                 style={{
-                  padding: 10,
+                  padding: 12,
                   borderRadius: radius(8),
                   backgroundColor: C.surface,
                   borderWidth: lineWidth(),
@@ -646,6 +1377,7 @@ function KeyboardSettings(props: {
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
                     gap: 8,
                   }}
                 >
@@ -665,54 +1397,348 @@ function KeyboardSettings(props: {
                       color: C.accent,
                     }}
                   >
-                    {tr('Preview')}: {formatRule(editor()!)}
+                    {tr('Preview')}: {draftPreview()}
                   </Text>
                 </View>
 
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Input
-                      value={equationText()}
-                      placeholder={tr('equation.placeholder')}
-                      onChange={(val: string) => {
-                        equationText.set(val);
-                        if (editorError()) editorError.set('');
-                      }}
-                      onSubmit={applyEquationInput}
-                    />
-                  </View>
-                  <ActionButton
-                    label={tr('Apply equation')}
-                    disabled={!equationText().trim()}
-                    onPress={applyEquationInput}
-                  />
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                  <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                    {tr('Rule type')}
+                  </Text>
+                  <Each
+                    of={RULE_TYPE_OPTIONS}
+                    key={(opt: (typeof RULE_TYPE_OPTIONS)[number]) => opt.kind}
+                  >
+                    {(opt) => {
+                      const active = () => editor()!.kind === opt().kind;
+                      return (
+                        <ToggleChip
+                          accessibilityLabel={tr(opt().titleKey)}
+                          checked={active()}
+                          label={tr(opt().titleKey)}
+                          onChange={() => {
+                            const cur = editor();
+                            if (cur) editor.set({ ...cur, kind: opt().kind });
+                            editorError.set('');
+                          }}
+                        />
+                      );
+                    }}
+                  </Each>
                 </View>
 
-                <ChordPicker
-                  title={tr('From')}
-                  keyCode={() => editor()!.fromKey}
-                  modifiers={() => editor()!.fromModifiers}
-                  onChange={(fromKey, fromModifiers) => {
+                <If when={editor()!.kind === 'tapHold'}>
+                  <View style={{ gap: 8 }}>
+                    <KeyGridPicker
+                      title={tr('Source key')}
+                      keyCode={() => editor()!.tapHoldFromKey}
+                      allowModifiers={true}
+                      onSelect={(code) => {
+                        const cur = editor();
+                        if (cur) editor.set({ ...cur, tapHoldFromKey: code });
+                        editorError.set('');
+                      }}
+                    />
+
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: radius(8),
+                        backgroundColor: C.panel,
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          fontWeight: fontWeights.semibold,
+                          color: C.text,
+                        }}
+                      >
+                        {tr('While held')}
+                      </Text>
+
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        <ToggleChip
+                          accessibilityLabel={tr('Hyper (Ctrl+Option+Shift+Cmd)')}
+                          checked={editor()!.heldUseHyper}
+                          label={tr('Hyper (Ctrl+Option+Shift+Cmd)')}
+                          onChange={() => {
+                            const cur = editor();
+                            if (!cur) return;
+                            editor.set({
+                              ...cur,
+                              heldUseHyper: !cur.heldUseHyper,
+                              heldKeys:
+                                cur.heldKeys.length > 0 ? cur.heldKeys : [KEY_LEFT_CONTROL],
+                            });
+                            editorError.set('');
+                          }}
+                        />
+                      </View>
+
+                      <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                        {tr('Side-specific modifiers')}
+                      </Text>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        <Each
+                          of={INDEPENDENT_MODIFIER_KEYS}
+                          key={(k: SupportedKeySpec) => String(k.code)}
+                        >
+                          {(spec) => {
+                            const checked = () =>
+                              !editor()!.heldUseHyper && editor()!.heldKeys.includes(spec().code);
+                            return (
+                              <ToggleChip
+                                accessibilityLabel={spec().label}
+                                checked={checked()}
+                                label={spec().shortLabel + ' ' + spec().label}
+                                onChange={() => toggleHeldKey(spec().code)}
+                              />
+                            );
+                          }}
+                        </Each>
+                      </View>
+                    </View>
+
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: radius(8),
+                        backgroundColor: C.panel,
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            fontWeight: fontWeights.semibold,
+                            color: C.text,
+                          }}
+                        >
+                          {tr('When tapped alone')}
+                        </Text>
+                        <ToggleChip
+                          accessibilityLabel={tr('Emit key on quick tap')}
+                          checked={editor()!.hasTapAlone}
+                          label={tr('Emit key on quick tap')}
+                          onChange={() => {
+                            const cur = editor();
+                            if (cur) editor.set({ ...cur, hasTapAlone: !cur.hasTapAlone });
+                            editorError.set('');
+                          }}
+                        />
+                      </View>
+
+                      <If when={editor()!.hasTapAlone}>
+                        <ChordPicker
+                          title={tr('Target key')}
+                          keyCode={() => editor()!.aloneKey}
+                          modifiers={() => editor()!.aloneModifiers}
+                          onChange={(aloneKey, aloneModifiers) => {
+                            const cur = editor();
+                            if (cur) editor.set({ ...cur, aloneKey, aloneModifiers });
+                            editorError.set('');
+                          }}
+                        />
+                      </If>
+
+                      <View style={{ gap: 5 }}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr('Tap timeout (ms)')}
+                          </Text>
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr('tapTimeout.hint')}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <Each of={TIMEOUT_PRESETS} key={(ms: number) => String(ms)}>
+                            {(ms) => (
+                              <ToggleChip
+                                accessibilityLabel={String(ms()) + 'ms'}
+                                checked={editor()!.aloneTimeoutText.trim() === String(ms())}
+                                label={String(ms()) + 'ms'}
+                                onChange={() => {
+                                  const cur = editor();
+                                  if (cur) editor.set({ ...cur, aloneTimeoutText: String(ms()) });
+                                  editorError.set('');
+                                }}
+                              />
+                            )}
+                          </Each>
+                          <View style={{ width: 92 }}>
+                            <Input
+                              value={editor()!.aloneTimeoutText}
+                              placeholder="250"
+                              onChange={(val: string) => {
+                                const cur = editor();
+                                if (cur) editor.set({ ...cur, aloneTimeoutText: val });
+                                editorError.set('');
+                              }}
+                            />
+                          </View>
+                        </View>
+                      </View>
+                    </View>
+                  </View>
+                </If>
+
+                <If when={editor()!.kind === 'modifier'}>
+                  <View style={{ gap: 8 }}>
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: radius(8),
+                        backgroundColor: C.panel,
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            fontWeight: fontWeights.semibold,
+                            color: C.text,
+                          }}
+                        >
+                          {tr('Source key')}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            fontWeight: fontWeights.medium,
+                            color: C.accent,
+                          }}
+                        >
+                          {getKeySpec(editor()!.modFromKey)?.label ?? '#' + String(editor()!.modFromKey)}
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        <Each
+                          of={MODIFIER_AND_CAPSLOCK_KEYS}
+                          key={(k: SupportedKeySpec) => String(k.code)}
+                        >
+                          {(spec) => {
+                            const selected = () => editor()!.modFromKey === spec().code;
+                            return (
+                              <ToggleChip
+                                accessibilityLabel={spec().label}
+                                checked={selected()}
+                                label={spec().shortLabel + ' ' + spec().label}
+                                onChange={() => {
+                                  const cur = editor();
+                                  if (cur) editor.set({ ...cur, modFromKey: spec().code });
+                                  editorError.set('');
+                                }}
+                              />
+                            );
+                          }}
+                        </Each>
+                      </View>
+                    </View>
+
+                    <KeyGridPicker
+                      title={tr('Target key')}
+                      keyCode={() => editor()!.modToKey}
+                      allowModifiers={true}
+                      excludeCapsLock={true}
+                      onSelect={(code) => {
+                        const cur = editor();
+                        if (cur) editor.set({ ...cur, modToKey: code });
+                        editorError.set('');
+                      }}
+                    />
+                  </View>
+                </If>
+
+                <If when={editor()!.kind === 'chord'}>
+                  <View style={{ gap: 8 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Input
+                          value={equationText()}
+                          placeholder={tr('equation.placeholder')}
+                          onChange={(val: string) => {
+                            equationText.set(val);
+                            if (editorError()) editorError.set('');
+                          }}
+                          onSubmit={applyEquationInput}
+                        />
+                      </View>
+                      <ActionButton
+                        label={tr('Apply equation')}
+                        disabled={!equationText().trim()}
+                        onPress={applyEquationInput}
+                      />
+                    </View>
+
+                    <ChordPicker
+                      title={tr('From')}
+                      keyCode={() => editor()!.fromKey}
+                      modifiers={() => editor()!.fromModifiers}
+                      onChange={(fromKey, fromModifiers) => {
+                        const cur = editor();
+                        if (cur) editor.set({ ...cur, fromKey, fromModifiers });
+                        editorError.set('');
+                      }}
+                    />
+
+                    <ChordPicker
+                      title={tr('To')}
+                      keyCode={() => editor()!.toKey}
+                      modifiers={() => editor()!.toModifiers}
+                      onChange={(toKey, toModifiers) => {
+                        const cur = editor();
+                        if (cur) editor.set({ ...cur, toKey, toModifiers });
+                        editorError.set('');
+                      }}
+                    />
+                  </View>
+                </If>
+
+                <AppScopeEditor
+                  mode={() => editor()!.appScopeMode}
+                  bundleIds={() => editor()!.appBundleIds}
+                  onChangeMode={(appScopeMode) => {
                     const cur = editor();
-                    if (cur) editor.set({ ...cur, fromKey, fromModifiers });
-                    if (editorError()) editorError.set('');
+                    if (cur) editor.set({ ...cur, appScopeMode });
+                    editorError.set('');
+                  }}
+                  onChangeBundleIds={(appBundleIds) => {
+                    const cur = editor();
+                    if (cur) editor.set({ ...cur, appBundleIds });
+                    editorError.set('');
                   }}
                 />
-
-                <ChordPicker
-                  title={tr('To')}
-                  keyCode={() => editor()!.toKey}
-                  modifiers={() => editor()!.toModifiers}
-                  onChange={(toKey, toModifiers) => {
-                    const cur = editor();
-                    if (cur) editor.set({ ...cur, toKey, toModifiers });
-                    if (editorError()) editorError.set('');
-                  }}
-                />
-
-                <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
-                  {tr('scope.note')}
-                </Text>
 
                 <If when={Boolean(editorError() || draftValidationError())}>
                   <InlineCallout
@@ -721,7 +1747,14 @@ function KeyboardSettings(props: {
                   />
                 </If>
 
-                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'flex-end',
+                    gap: 8,
+                  }}
+                >
                   <ActionButton
                     label={tr('Cancel')}
                     tone="quiet"
@@ -741,111 +1774,114 @@ function KeyboardSettings(props: {
             </If>
 
             <If when={state().rules.length === 0 && editor() === null}>
-              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
-                {tr('No rules yet. Add a rule or apply a preset below.')}
-              </Text>
+              <View style={{ paddingVertical: 8, gap: 6 }}>
+                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                  {tr('No rules yet. Add a rule or apply a preset below.')}
+                </Text>
+                <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                  {tr('scope.note')}
+                </Text>
+              </View>
             </If>
 
-            <Each of={state().rules} key={(rule: StoredRule) => rule.id}>
-              {(rule) => (
-                <View
-                  style={{
-                    paddingVertical: 6,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(8),
-                    backgroundColor: C.panel,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                  }}
-                >
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text
-                      style={{
-                        fontSize: fontSizes.secondary,
-                        fontWeight: fontWeights.medium,
-                        color: rule().enabled ? C.text : C.muted,
-                      }}
-                    >
-                      {formatRule(rule())}
-                    </Text>
-                    <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                      {formatRule(rule(), 'symbols')}
-                    </Text>
-                  </View>
-
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                    <ToggleChip
-                      accessibilityLabel={`${rule().enabled ? tr('Disable') : tr('Enable')} · ${formatRule(rule())}`}
-                      checked={rule().enabled}
-                      label={rule().enabled ? tr('Enabled') : tr('Disabled')}
-                      disabled={state().busy}
-                      onChange={() => void props.controller.toggleRule(rule().id)}
-                    />
-                    <IconButton
-                      icon="edit"
-                      label={`${tr('Edit')} · ${formatRule(rule())}`}
-                      disabled={state().busy || editor() !== null}
-                      onPress={() => openEdit(rule())}
-                    />
-                    <IconButton
-                      icon="trash"
-                      label={`${tr('Delete')} · ${formatRule(rule())}`}
-                      disabled={state().busy}
-                      onPress={() => void props.controller.removeRule(rule().id)}
-                    />
-                  </View>
-                </View>
-              )}
-            </Each>
-          </SectionCard>
-
-          {/* Presets Section */}
-          <SectionCard title={tr('Presets')}>
-            <View style={{ gap: 6 }}>
-              <Each of={KEY_PRESETS} key={(preset: KeyPreset) => preset.id}>
-                {(preset) => (
+            <Each of={state().rules} key={(r: StoredRule) => r.id}>
+              {(rule) => {
+                const appSummary = () => ruleAppSummary(rule());
+                return (
                   <View
                     style={{
-                      paddingVertical: 6,
-                      paddingHorizontal: 8,
+                      paddingVertical: 8,
+                      paddingHorizontal: 10,
                       borderRadius: radius(8),
                       backgroundColor: C.panel,
                       borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
+                      borderColor: rule().enabled ? C.line : C.lineSoft,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: 8,
+                      opacity: rule().enabled ? 1 : 0.62,
                     }}
                   >
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <View
                         style={{
-                          fontSize: fontSizes.small,
-                          fontWeight: fontWeights.medium,
-                          color: C.text,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 6,
                         }}
                       >
-                        {tr(preset().titleKey)}
-                      </Text>
-                      <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                        {tr(preset().descriptionKey)}
-                      </Text>
+                        <View
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 1,
+                            borderRadius: radius(PILL),
+                            backgroundColor: C.card,
+                            borderWidth: lineWidth(),
+                            borderColor: C.lineSoft,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: fontSizes.caption,
+                              color: C.muted,
+                              fontWeight: fontWeights.medium,
+                            }}
+                          >
+                            {ruleKindLabel(rule().kind)}
+                          </Text>
+                        </View>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                          }}
+                        >
+                          {formatRule({
+                            ...rule(),
+                            frontmostApplicationIf: undefined,
+                            frontmostApplicationUnless: undefined,
+                          })}
+                        </Text>
+                      </View>
+                      <If when={Boolean(appSummary())}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.accent }}>
+                          {appSummary()}
+                        </Text>
+                      </If>
                     </View>
-                    <ActionButton
-                      label={tr('Add rule')}
-                      icon="plus"
-                      disabled={state().busy || state().rules.length >= MAX_RULES}
-                      onPress={() => void applyPreset(preset())}
-                    />
+
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <ToggleChip
+                        accessibilityLabel={(rule().enabled ? tr('Disable') : tr('Enable')) + ' ' + formatRule(rule())}
+                        checked={rule().enabled}
+                        label={rule().enabled ? tr('Enabled') : tr('Disabled')}
+                        disabled={state().busy}
+                        onChange={() => void props.controller.toggleRule(rule().id)}
+                      />
+                      <IconButton
+                        icon="edit"
+                        label={tr('Edit') + ' · ' + formatRule(rule())}
+                        disabled={state().busy}
+                        onPress={() => openEdit(rule())}
+                      />
+                      <IconButton
+                        icon="trash"
+                        label={tr('Delete') + ' · ' + formatRule(rule())}
+                        disabled={state().busy}
+                        onPress={() => void props.controller.removeRule(rule().id)}
+                      />
+                    </View>
                   </View>
-                )}
-              </Each>
-            </View>
+                );
+              }}
+            </Each>
+
+            <If when={state().rules.length > 0}>
+              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>{tr('scope.note')}</Text>
+            </If>
           </SectionCard>
         </View>
       </Scroll>
@@ -974,10 +2010,9 @@ export function activate(context: UiActivationContext) {
       tool: {
         kind: 'view' as const,
         contract: 'maka.quick-launcher.tool',
-        render: ({ input }: { input: QuickToolInput }): JSX.Element | null =>
-          platform.os === 'macos' && platform.idiom !== 'terminal' ? (
-            <KeyboardLauncherTool input={input} controller={controller} />
-          ) : null,
+        render: (input: QuickToolInput): JSX.Element => (
+          <KeyboardLauncherTool input={input} controller={controller} />
+        ),
       },
     },
   };

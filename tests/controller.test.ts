@@ -27,13 +27,27 @@ import {
   type DesktopLeaseRevokeReason,
   type DesktopLeasesApi,
   type KeyMappingApi,
+  type KeyMappingApplyRequest,
   type KeyMappingStatus,
   type StorageLike,
 } from '../src/controller.ts';
-import { MOD_CONTROL } from '../src/keymap.ts';
+import {
+  isPresetEnabled,
+  KEY_CAPS_LOCK,
+  KEY_ESCAPE,
+  KEY_LEFT_CONTROL,
+  KEY_PRESETS,
+  KEY_RIGHT_COMMAND,
+  KEY_RIGHT_OPTION,
+  MOD_CONTROL,
+  MOD_HYPER,
+} from '../src/keymap.ts';
 
-function createMocks() {
+function createMocks(initialRaw?: string) {
   const store = new Map<string, string>();
+  if (initialRaw !== undefined) {
+    store.set('test.rules', initialRaw);
+  }
   const storageListeners = new Set<(ev: { key: string | null; value: string | null }) => void>();
   const revokeListeners = new Set<(ev: DesktopLeaseRevokedEvent) => void>();
   let intervalCb: (() => void) | null = null;
@@ -51,7 +65,7 @@ function createMocks() {
   };
 
   const requestCalls: Array<{ summary: string; details?: readonly string[]; scopeDigest?: string }> = [];
-  const applyCalls: Array<{ leaseId: string; ruleCount: number }> = [];
+  const applyCalls: KeyMappingApplyRequest[] = [];
   const revokeCalls: Array<string | undefined> = [];
   let deactivateCalls = 0;
 
@@ -85,7 +99,7 @@ function createMocks() {
       }
       leaseSeq += 1;
       const lease: DesktopLease = {
-        leaseId: `lease-${leaseSeq}`,
+        leaseId: 'lease-' + String(leaseSeq),
         capability: 'keyMapping',
         summary: input.summary,
         details: input.details ?? [],
@@ -122,7 +136,11 @@ function createMocks() {
 
   const keyMapping: KeyMappingApi = {
     async apply(req) {
-      applyCalls.push({ leaseId: req.leaseId, ruleCount: req.rules.length });
+      applyCalls.push(req);
+      const total =
+        (req.rules?.length ?? 0) +
+        (req.modifierRemaps?.length ?? 0) +
+        (req.tapHoldRules?.length ?? 0);
       if (nextApplyStatus) {
         currentStatus = nextApplyStatus;
         nextApplyStatus = null;
@@ -131,7 +149,7 @@ function createMocks() {
       currentStatus = {
         supported: true,
         status: 'active',
-        ruleCount: req.rules.length,
+        ruleCount: total,
         activeLeaseId: req.leaseId,
       };
       return currentStatus;
@@ -151,8 +169,8 @@ function createMocks() {
     },
   };
 
-  const emitRevoked = (reason: DesktopLeaseRevokeReason, leaseId?: string) => {
-    const id = leaseId ?? activeLease?.leaseId ?? 'lease-unknown';
+  const emitRevoked = (reason: DesktopLeaseRevokeReason) => {
+    const id = activeLease?.leaseId ?? 'lease-unknown';
     activeLease = null;
     currentStatus = {
       supported: true,
@@ -175,8 +193,8 @@ function createMocks() {
     keyMapping,
     storage,
     storageKey: 'test.rules',
-    formatSummary: (count) => `Remap ${count} shortcuts`,
-    formatMoreRules: (n) => `+${n} more`,
+    formatSummary: (count) => 'Remap ' + String(count) + ' shortcuts',
+    formatMoreRules: (n) => '+' + String(n) + ' more',
     setIntervalFn: (fn) => {
       intervalCb = fn;
       return 1;
@@ -189,6 +207,7 @@ function createMocks() {
 
   return {
     controller,
+    store,
     requestCalls,
     applyCalls,
     revokeCalls,
@@ -219,24 +238,23 @@ test('full lifecycle: add rule -> request lease -> apply -> scope change require
   assert.equal(ok, true);
   assert.equal(m.requestCalls.length, 1);
   assert.equal(m.applyCalls.length, 1);
+  // Pure v1 chord rules send only { leaseId, rules } for v1 host compatibility
+  assert.equal('modifierRemaps' in m.applyCalls[0]!, false);
+  assert.equal('tapHoldRules' in m.applyCalls[0]!, false);
+  assert.ok(m.requestCalls[0]!.scopeDigest!.startsWith('km-v1-'));
   assert.equal(m.controller.getState().mappingStatus.status, 'active');
   assert.equal(m.controller.getState().needsReapply, false);
 
   const firstDigest = m.requestCalls[0]!.scopeDigest;
-  assert.ok(firstDigest);
-
-  // Adding another enabled rule changes scopeDigest -> flags needsReapply
   await m.controller.addRule({ fromKey: 0x28, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 });
   assert.equal(m.controller.getState().needsReapply, true);
 
-  // Re-applying requests a NEW lease with the updated scopeDigest
   const ok2 = await m.controller.enableOrReapply();
   assert.equal(ok2, true);
   assert.equal(m.requestCalls.length, 2);
   assert.notEqual(m.requestCalls[1]!.scopeDigest, firstDigest);
   assert.equal(m.controller.getState().needsReapply, false);
 
-  // Disabling calls deactivate + revoke
   await m.controller.disable();
   assert.equal(m.getDeactivateCalls(), 1);
   assert.equal(m.revokeCalls.length, 1);
@@ -245,6 +263,166 @@ test('full lifecycle: add rule -> request lease -> apply -> scope change require
   m.controller.dispose();
   assert.equal(m.getStorageListenerCount(), 0);
   assert.equal(m.getRevokeListenerCount(), 0);
+});
+
+test('v2 payload sends tapHoldRules, modifierRemaps, chord rules, and normalized app conditions cleanly', async () => {
+  const m = createMocks();
+  m.controller.start();
+  await m.controller.addRule({
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeldKeys: [KEY_LEFT_CONTROL],
+    aloneTimeoutMs: 250,
+    frontmostApplicationUnless: ['com.apple.dt.Xcode'],
+  });
+  await m.controller.addRule({
+    kind: 'modifier',
+    fromKey: KEY_RIGHT_COMMAND,
+    toKey: KEY_RIGHT_OPTION,
+    frontmostApplicationIf: ['com.apple.Terminal', 'com.googlecode.iterm2'],
+  });
+  await m.controller.addRule({
+    kind: 'chord',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x7d,
+    toModifiers: 0,
+  });
+
+  const ok = await m.controller.enableOrReapply();
+  assert.equal(ok, true);
+  assert.equal(m.applyCalls.length, 1);
+  const sent = m.applyCalls[0]!;
+  assert.ok(m.requestCalls[0]!.scopeDigest!.startsWith('km-v2-'));
+  assert.deepEqual(sent.tapHoldRules, [
+    {
+      fromKey: 57,
+      toIfAlone: { key: 53 },
+      toWhileHeldKeys: [59],
+      aloneTimeoutMs: 250,
+      frontmostApplicationUnless: ['com.apple.dt.xcode'],
+    },
+  ]);
+  assert.deepEqual(sent.modifierRemaps, [
+    {
+      fromKey: 54,
+      toKey: 61,
+      frontmostApplicationIf: ['com.apple.terminal', 'com.googlecode.iterm2'],
+    },
+  ]);
+  assert.deepEqual(sent.rules, [
+    {
+      fromKey: 0x26,
+      fromModifiers: MOD_CONTROL,
+      toKey: 0x7d,
+      toModifiers: 0,
+    },
+  ]);
+
+  // Updating app condition on a rule changes scopeDigest -> flags needsReapply
+  const tapHoldId = m.controller.getState().rules[0]!.id;
+  const upd = await m.controller.updateRule(tapHoldId, {
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeld: MOD_HYPER,
+    aloneTimeoutMs: 250,
+    frontmostApplicationUnless: ['com.apple.dt.Xcode', 'com.microsoft.VSCode'],
+  });
+  assert.equal(upd.ok, true);
+  assert.equal(m.controller.getState().needsReapply, true);
+
+  m.controller.dispose();
+});
+
+test('togglePreset switches seamlessly between mutually exclusive CapsLock presets and toggles off cleanly', async () => {
+  const m = createMocks();
+  m.controller.start();
+
+  const escCtrl = KEY_PRESETS.find((p) => p.id === 'capslock-esc-ctrl')!;
+  const escHyper = KEY_PRESETS.find((p) => p.id === 'capslock-esc-hyper')!;
+
+  // Turn on CapsLock Esc/Ctrl
+  const r1 = await m.controller.togglePreset(escCtrl);
+  assert.equal(r1.active, true);
+  assert.equal(r1.added, 1);
+  assert.equal(isPresetEnabled(escCtrl, m.controller.getState().rules), true);
+
+  // One-click switch to CapsLock Esc/Hyper pauses conflicting Esc/Ctrl rule
+  const r2 = await m.controller.togglePreset(escHyper);
+  assert.equal(r2.active, true);
+  assert.equal(r2.disabledConflicts, 1);
+  assert.equal(isPresetEnabled(escHyper, m.controller.getState().rules), true);
+  assert.equal(isPresetEnabled(escCtrl, m.controller.getState().rules), false);
+
+  // Turning off Esc/Hyper removes its rule cleanly
+  const r3 = await m.controller.togglePreset(escHyper);
+  assert.equal(r3.active, false);
+  assert.equal(r3.removed, 1);
+  assert.equal(isPresetEnabled(escHyper, m.controller.getState().rules), false);
+
+  m.controller.dispose();
+});
+
+test('hidMappingUnavailable keeps lease active as degraded running state and recovers via polling', async () => {
+  const m = createMocks();
+  m.controller.start();
+  await m.controller.addRule({
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeldKeys: [KEY_LEFT_CONTROL],
+  });
+
+  m.setNextApplyStatus({
+    supported: true,
+    status: 'hidMappingUnavailable',
+    ruleCount: 1,
+    activeLeaseId: 'lease-1',
+    error: 'no HID keyboard devices found',
+  });
+  const ok = await m.controller.enableOrReapply();
+  assert.equal(ok, true);
+  assert.equal(m.controller.getState().leaseActive, true);
+  assert.equal(m.controller.getState().mappingStatus.status, 'hidMappingUnavailable');
+  assert.equal(m.revokeCalls.length, 0);
+
+  // External keyboard reconnects -> polling observes active
+  m.setCurrentStatus({
+    supported: true,
+    status: 'active',
+    ruleCount: 1,
+    activeLeaseId: 'lease-1',
+  });
+  m.tickPoll();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(m.controller.getState().mappingStatus.status, 'active');
+
+  m.controller.dispose();
+});
+
+test('loads v0.3.0 (version: 2) persisted storage losslessly and applies without data loss', async () => {
+  const v030Storage = JSON.stringify({
+    version: 2,
+    rules: [
+      { id: 'legacy-j', fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0, enabled: true },
+    ],
+  });
+  const m = createMocks(v030Storage);
+  m.controller.start();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(m.controller.getState().loaded, true);
+  assert.equal(m.controller.getState().rules.length, 1);
+  assert.equal(m.controller.getState().rules[0]!.id, 'legacy-j');
+  assert.equal(m.controller.getState().rules[0]!.kind, 'chord');
+
+  const ok = await m.controller.enableOrReapply();
+  assert.equal(ok, true);
+  assert.equal(m.applyCalls.length, 1);
+  assert.equal(m.applyCalls[0]!.rules!.length, 1);
+  m.controller.dispose();
 });
 
 test('secureInput pauses cleanly and auto-resumes via status polling', async () => {
@@ -262,7 +440,6 @@ test('secureInput pauses cleanly and auto-resumes via status polling', async () 
   assert.equal(ok, true);
   assert.equal(m.controller.getState().mappingStatus.status, 'secureInput');
 
-  // Simulate Secure Input clearing -> next poll sees active
   m.setCurrentStatus({
     supported: true,
     status: 'active',
@@ -282,29 +459,37 @@ test('handles onRevoked reasons (permissionRevoked, unavailable, userRevoked) an
   m.controller.start();
   await m.controller.addRule({ fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 });
 
-  // Denied by user
   m.setNextRequestResult({ status: 'denied', reason: 'userDenied' });
   assert.equal(await m.controller.enableOrReapply(), false);
   assert.equal(m.controller.getState().lastDenialReason, 'userDenied');
 
-  // Granted then revoked due to permissionRevoked
   assert.equal(await m.controller.enableOrReapply(), true);
   m.emitRevoked('permissionRevoked');
   assert.equal(m.controller.getState().leaseActive, false);
   assert.equal(m.controller.getState().lastRevokeReason, 'permissionRevoked');
   assert.equal(m.controller.getState().mappingStatus.status, 'permissionRequired');
 
-  // Granted then revoked due to unavailable
   assert.equal(await m.controller.enableOrReapply(), true);
   m.emitRevoked('unavailable');
   assert.equal(m.controller.getState().lastRevokeReason, 'unavailable');
   assert.equal(m.controller.getState().mappingStatus.status, 'unavailable');
 
-  // Granted then revoked by user in Maka settings
   assert.equal(await m.controller.enableOrReapply(), true);
   m.emitRevoked('userRevoked');
   assert.equal(m.controller.getState().lastRevokeReason, 'userRevoked');
   assert.equal(m.controller.getState().mappingStatus.status, 'inactive');
+
+  // invalidRules revokes newly granted orphan lease
+  m.setNextApplyStatus({
+    supported: true,
+    status: 'invalidRules',
+    ruleCount: 0,
+    activeLeaseId: null,
+    error: 'bad rule',
+  });
+  assert.equal(await m.controller.enableOrReapply(), false);
+  assert.equal(m.revokeCalls.length, 1);
+  assert.equal(m.controller.getState().leaseActive, false);
 
   m.controller.dispose();
 });
@@ -312,13 +497,15 @@ test('handles onRevoked reasons (permissionRevoked, unavailable, userRevoked) an
 test('removing the last enabled rule while active automatically deactivates and revokes lease', async () => {
   const m = createMocks();
   m.controller.start();
-  await m.controller.addRule({ fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 });
+  await m.controller.addRule({ fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: 0x35, toModifiers: 0 });
   assert.equal(await m.controller.enableOrReapply(), true);
 
-  const ruleId = m.controller.getState().rules[0]!.id;
-  await m.controller.removeRule(ruleId);
+  const id = m.controller.getState().rules[0]!.id;
+  await m.controller.removeRule(id);
   assert.equal(m.getDeactivateCalls(), 1);
   assert.equal(m.revokeCalls.length, 1);
+  assert.equal(m.controller.getState().leaseActive, false);
   assert.equal(m.controller.getState().mappingStatus.status, 'inactive');
+
   m.controller.dispose();
 });

@@ -87,7 +87,8 @@ npm run check  # 校验 manifest、ui.js 与 plugin.maka-plugin
 
 ## 历史版本 · Previous Releases
 
-- **v0.4.0** — 官方 PR #7724 `keyMapping v2` 底座（Karabiner 风格 Caps Lock Tap-Hold、Hyper 键、独立左右修饰键、Per-App 应用作用域条件）
+- **v0.4.1** — 修复 `v0.4.0` 快捷面板工具 `tool.render` 参数解构与 macOS 桌面平台守卫回归
+- [v0.4.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.4.0) — 官方 PR #7724 `keyMapping v2` 底座（Karabiner 风格 Caps Lock Tap-Hold、Hyper 键、独立左右修饰键、Per-App 应用作用域条件）
 - [v0.3.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.3.0) — 官方 PR #7673 底座（支持官方 Nightly `>= 0.3.0-nightly.20261207.68`）
 - [v0.2.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.2.0) — 旧版 PR #7511 原型宿主适配
 - [v0.1.0](https://github.com/ARE404/maka-plugin-keyboard/releases/tag/v0.1.0) — 旧版 Keyboard Preview 原型

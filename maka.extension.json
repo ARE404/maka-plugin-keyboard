@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "maka.keyboard",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "displayName": "Keyboard Tools",
   "description": "Karabiner-style global keyboard remapping on macOS with Caps Lock Tap-Hold, Hyper key, left/right modifiers, and per-app rules.",
   "icon": "command",

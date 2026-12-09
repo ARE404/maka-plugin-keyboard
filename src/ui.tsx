@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  platform,
   Scroll,
   signal,
   Storage,
@@ -2090,9 +2091,10 @@ export function activate(context: UiActivationContext) {
       tool: {
         kind: 'view' as const,
         contract: 'maka.quick-launcher.tool',
-        render: (input: QuickToolInput): JSX.Element => (
-          <KeyboardLauncherTool input={input} controller={controller} />
-        ),
+        render: ({ input }: { input: QuickToolInput }): JSX.Element | null =>
+          platform.os === 'macos' && platform.idiom !== 'terminal' ? (
+            <KeyboardLauncherTool input={input} controller={controller} />
+          ) : null,
       },
     },
   };

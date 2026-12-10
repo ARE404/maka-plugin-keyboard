@@ -19,9 +19,11 @@
 
 import {
   buildLeaseRequest,
+  checkRulePlatformCompatibility,
   compileActiveRules,
   computeScopeDigest,
   generateRuleId,
+  getPlatformCapabilities,
   isPresetEnabled,
   MAX_RULES,
   normalizeRuleInput,
@@ -30,10 +32,13 @@ import {
   rulesConflict,
   validateSingleRule,
   type KeyMappingModifierRemap,
+  type KeyMappingPlatform,
   type KeyMappingRule,
   type KeyMappingTapHoldRule,
   type KeyPreset,
+  type PlatformCapabilities,
   type RuleInput,
+  type RulePlatformIssueCode,
   type StoredRule,
   type StoredState,
 } from './keymap.ts';
@@ -138,12 +143,21 @@ export interface StorageLike {
   on?(event: 'change', listener: (ev: { key: string | null; value: string | null }) => void): () => void;
 }
 
+export interface IncompatibleRuleEntry {
+  readonly id: string;
+  readonly issues: readonly RulePlatformIssueCode[];
+}
+
 export interface ControllerState {
+  readonly platform: KeyMappingPlatform;
+  readonly capabilities: PlatformCapabilities;
   readonly loaded: boolean;
   readonly supported: boolean;
   readonly declared: boolean;
   readonly busy: boolean;
   readonly rules: readonly StoredRule[];
+  readonly incompatibleRules: readonly IncompatibleRuleEntry[];
+  readonly incompatibleEnabledRuleIds: readonly string[];
   readonly leaseActive: boolean;
   readonly leaseId: string | null;
   readonly leaseScopeDigest: string | null;
@@ -157,6 +171,7 @@ export interface ControllerState {
 }
 
 export interface ControllerOptions {
+  readonly platform?: string;
   readonly leases?: DesktopLeasesApi;
   readonly keyMapping?: KeyMappingApi;
   readonly storage: StorageLike;
@@ -209,7 +224,9 @@ function isV2HostIncompatibleError(reason: unknown): boolean {
 }
 
 export function createKeyboardController(options: ControllerOptions) {
-  const hasDesktopApis = Boolean(options.leases && options.keyMapping);
+  const capabilities = getPlatformCapabilities(options.platform ?? 'macos');
+  const hasDesktopApis =
+    capabilities.supportsKeyMapping && Boolean(options.leases && options.keyMapping);
   const pollIntervalMs = options.pollIntervalMs ?? 1500;
   const setIntervalFn =
     options.setIntervalFn ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
@@ -227,11 +244,15 @@ export function createKeyboardController(options: ControllerOptions) {
   const listeners = new Set<(state: ControllerState) => void>();
 
   let state: ControllerState = {
+    platform: capabilities.platform,
+    capabilities,
     loaded: false,
     supported: hasDesktopApis,
     declared: hasDesktopApis,
     busy: false,
     rules: [],
+    incompatibleRules: [],
+    incompatibleEnabledRuleIds: [],
     leaseActive: false,
     leaseId: null,
     leaseScopeDigest: null,
@@ -254,10 +275,23 @@ export function createKeyboardController(options: ControllerOptions) {
         next.appliedScopeDigest !== null &&
         currentScopeDigest !== next.appliedScopeDigest,
     );
+    const incompatibleRules: IncompatibleRuleEntry[] = [];
+    const incompatibleEnabledRuleIds: string[] = [];
+    for (const rule of next.rules) {
+      const compat = checkRulePlatformCompatibility(rule, capabilities.platform);
+      if (!compat.compatible) {
+        incompatibleRules.push({ id: rule.id, issues: compat.issues });
+        if (rule.enabled) {
+          incompatibleEnabledRuleIds.push(rule.id);
+        }
+      }
+    }
     return {
       ...next,
       currentScopeDigest,
       needsReapply,
+      incompatibleRules,
+      incompatibleEnabledRuleIds,
     };
   }
 
@@ -327,7 +361,7 @@ export function createKeyboardController(options: ControllerOptions) {
 
   async function refreshStatus(): Promise<KeyMappingStatus> {
     if (disposed) return state.mappingStatus;
-    if (!options.leases || !options.keyMapping) {
+    if (!capabilities.supportsKeyMapping || !options.leases || !options.keyMapping) {
       update({
         supported: false,
         declared: false,
@@ -345,24 +379,33 @@ export function createKeyboardController(options: ControllerOptions) {
         options.keyMapping.status(),
       ]);
       if (disposed) return mappingStatus;
-      const supported = Boolean(leaseStatus.supported && mappingStatus.supported);
-      const isRunning = isRunningMappingStatus(mappingStatus.status);
+      const supported = Boolean(
+        capabilities.supportsKeyMapping && leaseStatus.supported && mappingStatus.supported,
+      );
+      const effectiveStatus: KeyMappingStatus = supported
+        ? mappingStatus
+        : {
+            ...mappingStatus,
+            supported: false,
+            status: 'unsupported',
+          };
+      const isRunning = supported && isRunningMappingStatus(effectiveStatus.status);
       const leaseChanged =
         leaseStatus.leaseId !== null && leaseStatus.leaseId !== state.leaseId;
       update({
         supported,
         declared: leaseStatus.declared,
-        leaseActive: leaseStatus.active,
-        leaseId: leaseStatus.leaseId,
-        leaseScopeDigest: leaseStatus.scopeDigest,
+        leaseActive: supported && leaseStatus.active,
+        leaseId: supported ? leaseStatus.leaseId : null,
+        leaseScopeDigest: supported ? leaseStatus.scopeDigest : null,
         appliedScopeDigest: isRunning
           ? (leaseChanged
               ? leaseStatus.scopeDigest
               : (state.appliedScopeDigest ?? leaseStatus.scopeDigest))
           : null,
-        mappingStatus,
+        mappingStatus: effectiveStatus,
       });
-      return mappingStatus;
+      return effectiveStatus;
     } catch (reason) {
       if (disposed) return state.mappingStatus;
       update({
@@ -414,7 +457,7 @@ export function createKeyboardController(options: ControllerOptions) {
   async function enableOrReapply(): Promise<boolean> {
     await ensureLoaded();
     if (disposed || state.busy) return false;
-    if (!options.leases || !options.keyMapping) {
+    if (!capabilities.supportsKeyMapping || !options.leases || !options.keyMapping) {
       update({
         supported: false,
         lastDenialReason: 'unsupported',
@@ -424,7 +467,7 @@ export function createKeyboardController(options: ControllerOptions) {
     }
 
     const enabledRules = state.rules.filter((r) => r.enabled);
-    const compiled = compileActiveRules(enabledRules);
+    const compiled = compileActiveRules(enabledRules, capabilities.platform);
     if (!compiled.ok) {
       update({ error: compiled.code });
       return false;
@@ -433,6 +476,7 @@ export function createKeyboardController(options: ControllerOptions) {
     const requestPayload = buildLeaseRequest(enabledRules, {
       summaryText: options.formatSummary(compiled.totalCount),
       formatMoreRules: options.formatMoreRules,
+      platform: capabilities.platform,
     });
 
     update({ busy: true, error: '', lastDenialReason: null, lastRevokeReason: null });
@@ -616,7 +660,7 @@ export function createKeyboardController(options: ControllerOptions) {
     }
     const spec = normalizeRuleInput(input);
     const existingForCheck = enabled ? state.rules.filter((r) => r.enabled) : [];
-    const validation = validateSingleRule(spec, existingForCheck);
+    const validation = validateSingleRule(spec, existingForCheck, capabilities.platform);
     if (!validation.ok) {
       update({ error: validation.code });
       return { ok: false, error: validation.code };
@@ -637,7 +681,7 @@ export function createKeyboardController(options: ControllerOptions) {
     if (!existing) return { ok: false, error: 'notFound' };
     const spec = normalizeRuleInput(input);
     const peers = existing.enabled ? state.rules.filter((r) => r.id !== id && r.enabled) : [];
-    const validation = validateSingleRule(spec, peers);
+    const validation = validateSingleRule(spec, peers, capabilities.platform);
     if (!validation.ok) {
       update({ error: validation.code });
       return { ok: false, error: validation.code };
@@ -657,7 +701,7 @@ export function createKeyboardController(options: ControllerOptions) {
     const nextEnabled = !target.enabled;
     if (nextEnabled) {
       const activePeers = state.rules.filter((r) => r.id !== id && r.enabled);
-      const validation = validateSingleRule(target, activePeers);
+      const validation = validateSingleRule(target, activePeers, capabilities.platform);
       if (!validation.ok) {
         update({ error: validation.code });
         return { ok: false, error: validation.code };
@@ -691,7 +735,7 @@ export function createKeyboardController(options: ControllerOptions) {
         continue;
       }
       const spec = normalizeRuleInput(input);
-      const validation = validateSingleRule(spec, activePeers);
+      const validation = validateSingleRule(spec, activePeers, capabilities.platform);
       if (!validation.ok) {
         skipped += 1;
         continue;
@@ -731,6 +775,21 @@ export function createKeyboardController(options: ControllerOptions) {
         await commitRules(nextRules);
       }
       return { active: false, added: 0, removed, disabledConflicts: 0 };
+    }
+
+    for (const spec of preset.rules) {
+      const compat = checkRulePlatformCompatibility(spec, capabilities.platform);
+      if (!compat.compatible) {
+        const code = compat.issues[0]!;
+        update({ error: code });
+        return {
+          active: false,
+          added: 0,
+          removed: 0,
+          disabledConflicts: 0,
+          error: code,
+        };
+      }
     }
 
     // Pick at most one existing stored rule (prefer already enabled) per preset canonical key.
@@ -774,7 +833,7 @@ export function createKeyboardController(options: ControllerOptions) {
     let added = 0;
     for (const spec of rulesToAdd) {
       const activePeers = nextRules.filter((r) => r.enabled);
-      if (!validateSingleRule(spec, activePeers).ok) continue;
+      if (!validateSingleRule(spec, activePeers, capabilities.platform).ok) continue;
       nextRules.push({
         ...spec,
         id: generateRuleId(),

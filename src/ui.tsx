@@ -41,13 +41,18 @@ import {
 } from './controller';
 import {
   afterKeyword,
+  checkRulePlatformCompatibility,
   COMMON_APP_BUNDLES,
   DEFAULT_ALONE_TIMEOUT_MS,
   formatAppConditionSummary,
   formatChord,
   formatRule,
   formatRuleEquation,
+  getKeyLabel,
   getKeySpec,
+  getModifierOptions,
+  getPlatformCapabilities,
+  getPresetsForPlatform,
   INDEPENDENT_MODIFIER_KEYS,
   isPresetEnabled,
   isValidBundleId,
@@ -57,7 +62,6 @@ import {
   KEY_LEFT_CONTROL,
   KEY_LEFT_OPTION,
   KEY_LEFT_SHIFT,
-  KEY_PRESETS,
   MAX_ALONE_TIMEOUT_MS,
   MAX_APP_CONDITIONS_PER_RULE,
   MAX_RULES,
@@ -68,14 +72,16 @@ import {
   MOD_OPTION,
   MOD_SHIFT,
   MODIFIER_AND_CAPSLOCK_KEYS,
-  MODIFIER_OPTIONS,
   parseEquation,
   SUPPORTED_KEYS,
   toggleModifier,
   validateSingleRule,
   type CommonAppBundle,
   type KeyCategory,
+  type KeyMappingPlatform,
   type KeyPreset,
+  type ModifierOptionSpec,
+  type PlatformCapabilities,
   type RuleKind,
   type RuleSpec,
   type StoredRule,
@@ -198,8 +204,6 @@ const APP_SCOPE_OPTIONS: readonly { readonly mode: AppScopeMode; readonly titleK
 ];
 
 const TIMEOUT_PRESETS = [150, 200, 250, 350, 500] as const;
-const KARABINER_PRESETS = KEY_PRESETS.filter((p) => p.group === 'karabiner');
-const SHORTCUT_PRESETS = KEY_PRESETS.filter((p) => p.group === 'shortcuts');
 
 function keysForCategory(
   category: KeyCategory,
@@ -210,16 +214,16 @@ function keysForCategory(
   );
 }
 
-function defaultEditorDraft(): EditorDraft {
+function defaultEditorDraft(targetPlatform: KeyMappingPlatform = 'macos'): EditorDraft {
   return {
     id: null,
-    kind: 'tapHold',
+    kind: targetPlatform === 'macos' ? 'tapHold' : 'modifier',
     fromKey: 0x26,
     fromModifiers: MOD_CONTROL,
     toKey: 0x7d,
     toModifiers: 0,
     modFromKey: KEY_CAPS_LOCK,
-    modToKey: KEY_LEFT_CONTROL,
+    modToKey: targetPlatform === 'windows' ? KEY_ESCAPE : KEY_LEFT_CONTROL,
     tapHoldFromKey: KEY_CAPS_LOCK,
     heldUseHyper: false,
     heldKeys: [KEY_LEFT_CONTROL],
@@ -230,6 +234,27 @@ function defaultEditorDraft(): EditorDraft {
     appScopeMode: 'all',
     appBundleIds: [],
   };
+}
+
+function canEditRuleOnPlatform(
+  rule: StoredRule,
+  capabilities: PlatformCapabilities,
+): boolean {
+  if (!capabilities.supportsKeyMapping) {
+    return false;
+  }
+  if (rule.kind === 'tapHold' && !capabilities.supportsTapHold) {
+    return false;
+  }
+  const hasAppFilter = Boolean(
+    (rule.frontmostApplicationIf && rule.frontmostApplicationIf.length > 0) ||
+      (rule.frontmostApplicationUnless && rule.frontmostApplicationUnless.length > 0),
+  );
+  // Prevent editing app-filtered rules when the app filter UI is hidden so saving can never drop bundle IDs.
+  if (hasAppFilter && !capabilities.supportsAppConditions) {
+    return false;
+  }
+  return true;
 }
 
 function draftFromStoredRule(rule: StoredRule): EditorDraft {
@@ -380,14 +405,27 @@ function buildRuleSpecFromDraft(
   };
 }
 
-function revokeMessage(reason: DesktopLeaseRevokeReason): string {
+function unsupportedDescription(targetPlatform: KeyMappingPlatform): string {
+  return targetPlatform === 'windows'
+    ? tr('status.unsupportedWindowsDesc')
+    : tr('status.unsupportedDesc');
+}
+
+function revokeMessage(
+  reason: DesktopLeaseRevokeReason,
+  targetPlatform: KeyMappingPlatform,
+): string {
   switch (reason) {
     case 'userRevoked':
       return tr('revoked.userRevoked');
     case 'permissionRevoked':
-      return tr('revoked.permissionRevoked');
+      return targetPlatform === 'windows'
+        ? tr('revoked.permissionRevokedWindows')
+        : tr('revoked.permissionRevoked');
     case 'unavailable':
-      return tr('revoked.unavailable');
+      return targetPlatform === 'windows'
+        ? tr('revoked.unavailableWindows')
+        : tr('revoked.unavailable');
     case 'superseded':
       return tr('revoked.superseded');
     default:
@@ -395,35 +433,48 @@ function revokeMessage(reason: DesktopLeaseRevokeReason): string {
   }
 }
 
-function denialMessage(reason: DesktopLeaseDeniedReason): string {
+function denialMessage(
+  reason: DesktopLeaseDeniedReason,
+  targetPlatform: KeyMappingPlatform,
+): string {
   switch (reason) {
     case 'userDenied':
       return tr('denied.userDenied');
     case 'permissionRequired':
-      return tr('denied.permissionRequired');
+      return targetPlatform === 'windows'
+        ? tr('denied.permissionRequiredWindows')
+        : tr('denied.permissionRequired');
     case 'busy':
       return tr('denied.busy');
     case 'undeclared':
       return tr('denied.undeclared');
     case 'unsupported':
-      return tr('denied.unsupported');
+      return targetPlatform === 'windows'
+        ? tr('denied.unsupportedWindows')
+        : tr('denied.unsupported');
     default:
       return tr('denied.other', { reason });
   }
 }
 
-function localizedRuleError(code: string): string {
+function localizedRuleError(code: string, targetPlatform: KeyMappingPlatform): string {
   switch (code) {
     case 'selfLoop':
       return tr('err.selfLoop');
     case 'duplicateChord':
       return tr('err.duplicateChord');
     case 'duplicateRule':
-      return tr('err.duplicateRule');
+      return targetPlatform === 'windows'
+        ? tr('err.duplicateRuleWindows')
+        : tr('err.duplicateRule');
     case 'conflictingRule':
-      return tr('err.conflictingRule');
+      return targetPlatform === 'windows'
+        ? tr('err.conflictingRuleWindows')
+        : tr('err.conflictingRule');
     case 'modifierKeyInChord':
-      return tr('err.modifierKeyInChord');
+      return targetPlatform === 'windows'
+        ? tr('err.modifierKeyInChordWindows')
+        : tr('err.modifierKeyInChord');
     case 'invalidModifierFromKey':
       return tr('err.invalidModifierFromKey');
     case 'capsLockAsTarget':
@@ -444,6 +495,16 @@ function localizedRuleError(code: string): string {
       return tr('err.invalidBundleId');
     case 'appScope.emptyWarning':
       return tr('appScope.emptyWarning');
+    case 'windowsTapHoldUnsupported':
+      return tr('err.windowsTapHoldUnsupported');
+    case 'windowsAppConditionUnsupported':
+      return tr('err.windowsAppConditionUnsupported');
+    case 'windowsReservedCtrlAltDel':
+      return tr('err.windowsReservedCtrlAltDel');
+    case 'windowsReservedWinL':
+      return tr('err.windowsReservedWinL');
+    case 'platformUnsupported':
+      return tr('err.platformUnsupported');
     case 'tooMany':
       return tr('err.tooMany', { max: MAX_RULES });
     case 'empty':
@@ -455,8 +516,12 @@ function localizedRuleError(code: string): string {
   }
 }
 
-function localizedFormatRule(rule: RuleSpec | StoredRule): string {
+function localizedFormatRule(
+  rule: RuleSpec | StoredRule,
+  targetPlatform: KeyMappingPlatform,
+): string {
   return formatRule(rule, 'text', {
+    platform: targetPlatform,
     tap: tr('fmt.tap'),
     hold: tr('fmt.hold'),
     hyper: tr('fmt.hyper'),
@@ -481,12 +546,20 @@ function statusBadgeMeta(state: ControllerState): {
   label: string;
   description: string;
 } {
+  if (!state.supported || state.mappingStatus.status === 'unsupported') {
+    return {
+      tone: 'neutral',
+      label: tr('Unsupported'),
+      description: unsupportedDescription(state.platform),
+    };
+  }
+  const isWindows = state.platform === 'windows';
   switch (state.mappingStatus.status) {
     case 'active':
       return {
         tone: 'success',
         label: tr('Active · {count} rules', { count: state.mappingStatus.ruleCount }),
-        description: tr('status.activeDesc'),
+        description: isWindows ? tr('status.activeWindowsDesc') : tr('status.activeDesc'),
       };
     case 'secureInput':
       return {
@@ -504,13 +577,17 @@ function statusBadgeMeta(state: ControllerState): {
       return {
         tone: 'danger',
         label: tr('Permission required'),
-        description: tr('status.permissionRequiredDesc'),
+        description: isWindows
+          ? tr('status.permissionRequiredWindowsDesc')
+          : tr('status.permissionRequiredDesc'),
       };
     case 'unavailable':
       return {
         tone: 'danger',
         label: tr('Unavailable'),
-        description: tr('status.unavailableDesc'),
+        description: isWindows
+          ? tr('status.unavailableWindowsDesc')
+          : tr('status.unavailableDesc'),
       };
     case 'invalidRules':
       return {
@@ -518,23 +595,18 @@ function statusBadgeMeta(state: ControllerState): {
         label: tr('Invalid rules'),
         description: state.mappingStatus.error || tr('status.invalidRulesDesc'),
       };
-    case 'unsupported':
-      return {
-        tone: 'neutral',
-        label: tr('Unsupported'),
-        description: tr('status.unsupportedDesc'),
-      };
     default:
       return {
         tone: 'neutral',
         label: tr('Inactive'),
-        description: tr('status.inactiveDesc'),
+        description: isWindows ? tr('status.inactiveWindowsDesc') : tr('status.inactiveDesc'),
       };
   }
 }
 
 function KeyGridPicker(props: {
   title: string;
+  platform: KeyMappingPlatform;
   keyCode: () => number;
   syncNonce: () => number;
   allowModifiers: boolean;
@@ -554,7 +626,7 @@ function KeyGridPicker(props: {
     const picked = pickedCategory();
     return picked && picked.nonce === props.syncNonce() ? picked.value : derivedCategory();
   };
-  const currentLabel = () => getKeySpec(props.keyCode())?.label ?? '#' + String(props.keyCode());
+  const currentLabel = () => getKeyLabel(props.keyCode(), props.platform, 'text');
 
   return (
     <View
@@ -638,10 +710,11 @@ function KeyGridPicker(props: {
         >
           {(spec) => {
             const selected = () => props.keyCode() === spec().code;
+            const keyLabel = () => getKeyLabel(spec().code, props.platform, 'text');
             return (
               <BaseButton
                 selected={selected()}
-                accessibilityLabel={props.title + ' ' + spec().label}
+                accessibilityLabel={props.title + ' ' + keyLabel()}
                 onPress={() => props.onSelect(spec().code)}
                 style={{
                   minWidth: 32,
@@ -665,7 +738,7 @@ function KeyGridPicker(props: {
                     color: selected() ? C.accent : C.text,
                   }}
                 >
-                  {spec().label}
+                  {keyLabel()}
                 </Text>
               </BaseButton>
             );
@@ -678,11 +751,13 @@ function KeyGridPicker(props: {
 
 function ChordPicker(props: {
   title: string;
+  platform: KeyMappingPlatform;
   keyCode: () => number;
   modifiers: () => number;
   syncNonce: () => number;
   onChange(nextKey: number, nextModifiers: number): void;
 }) {
+  const modifierOptions = getModifierOptions(props.platform);
   const derivedCategory = (): KeyCategory => {
     const found = getKeySpec(props.keyCode());
     return found && found.category !== 'modifiers' ? found.category : 'letters';
@@ -728,20 +803,22 @@ function ChordPicker(props: {
             color: C.accent,
           }}
         >
-          {formatChord(props.keyCode(), props.modifiers())}
+          {formatChord(props.keyCode(), props.modifiers(), 'text', props.platform)}
         </Text>
       </View>
 
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
         <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>{tr('Modifiers')}</Text>
-        <Each of={MODIFIER_OPTIONS} key={(m: (typeof MODIFIER_OPTIONS)[number]) => String(m.bit)}>
+        <Each of={modifierOptions} key={(m: ModifierOptionSpec) => String(m.bit)}>
           {(mod) => {
             const checked = () => (props.modifiers() & mod().bit) !== 0;
+            const chipLabel = () =>
+              mod().symbol === mod().name ? mod().name : mod().symbol + ' ' + mod().name;
             return (
               <ToggleChip
                 accessibilityLabel={props.title + ' ' + mod().name}
                 checked={checked()}
-                label={mod().symbol + ' ' + mod().name}
+                label={chipLabel()}
                 onChange={() =>
                   props.onChange(props.keyCode(), toggleModifier(props.modifiers(), mod().bit))
                 }
@@ -792,10 +869,11 @@ function ChordPicker(props: {
         <Each of={keysForCategory(category())} key={(k: SupportedKeySpec) => String(k.code)}>
           {(spec) => {
             const selected = () => props.keyCode() === spec().code;
+            const keyLabel = () => getKeyLabel(spec().code, props.platform, 'text');
             return (
               <BaseButton
                 selected={selected()}
-                accessibilityLabel={props.title + ' ' + spec().label}
+                accessibilityLabel={props.title + ' ' + keyLabel()}
                 onPress={() => props.onChange(spec().code, props.modifiers())}
                 style={{
                   minWidth: 32,
@@ -819,7 +897,7 @@ function ChordPicker(props: {
                     color: selected() ? C.accent : C.text,
                   }}
                 >
-                  {spec().label}
+                  {keyLabel()}
                 </Text>
               </BaseButton>
             );
@@ -1007,8 +1085,20 @@ function KeyboardSettings(props: {
   const feedback = signal('');
 
   const state = () => props.snapshot();
+  const targetPlatform = () => state().platform;
+  const capabilities = () => state().capabilities;
   const enabledCount = () => state().rules.filter((r) => r.enabled).length;
+  const hasIncompatibleEnabled = () => state().incompatibleEnabledRuleIds.length > 0;
   const isRunning = () => isRunningMappingStatus(state().mappingStatus.status);
+  const presets = () => getPresetsForPlatform(targetPlatform());
+  const modifierPresets = () => presets().filter((p) => p.group === 'karabiner');
+  const shortcutPresets = () => presets().filter((p) => p.group === 'shortcuts');
+  const availableRuleTypes = () =>
+    capabilities().supportsTapHold
+      ? RULE_TYPE_OPTIONS
+      : RULE_TYPE_OPTIONS.filter((opt) => opt.kind !== 'tapHold');
+  const scopeNoteText = () =>
+    targetPlatform() === 'windows' ? tr('scope.noteWindows') : tr('scope.note');
 
   const resetEditorTransient = () => {
     editorError.set('');
@@ -1020,26 +1110,30 @@ function KeyboardSettings(props: {
   const openAdd = () => {
     resetEditorTransient();
     equationText.set('');
-    editor.set(defaultEditorDraft());
+    editor.set(defaultEditorDraft(targetPlatform()));
   };
 
   const openEdit = (rule: StoredRule) => {
+    if (!canEditRuleOnPlatform(rule, capabilities())) return;
     resetEditorTransient();
-    equationText.set(formatRuleEquation(rule));
+    equationText.set(formatRuleEquation(rule, targetPlatform()));
     editor.set(draftFromStoredRule(rule));
   };
 
   const applyEquationInput = () => {
     const raw = equationText().trim();
     if (!raw) return;
-    const parsed = parseEquation(raw);
+    const plat = targetPlatform();
+    const parsed = parseEquation(raw, plat);
     if (!parsed.ok) {
       if (parsed.reason === 'unsupportedKey') {
         editorError.set(tr('err.unsupportedKey', { token: parsed.token ?? '' }));
       } else if (parsed.reason === 'selfLoop') {
         editorError.set(tr('err.selfLoop'));
       } else {
-        editorError.set(tr('err.invalidEquation'));
+        editorError.set(
+          plat === 'windows' ? tr('err.invalidEquationWindows') : tr('err.invalidEquation'),
+        );
       }
       return;
     }
@@ -1071,36 +1165,38 @@ function KeyboardSettings(props: {
     if (!current) return '';
     const built = buildRuleSpecFromDraft(current);
     if (!built.ok) return '—';
-    return localizedFormatRule(built.spec);
+    return localizedFormatRule(built.spec, targetPlatform());
   };
 
   const draftValidationError = (): string => {
     const current = editor();
     if (!current) return '';
+    const plat = targetPlatform();
     const built = buildRuleSpecFromDraft(current);
-    if (!built.ok) return localizedRuleError(built.error);
+    if (!built.ok) return localizedRuleError(built.error, plat);
     const editingRule = current.id ? state().rules.find((r) => r.id === current.id) : undefined;
     const peers =
       editingRule && !editingRule.enabled
         ? []
         : state().rules.filter((r) => r.enabled && r.id !== current.id);
-    const check = validateSingleRule(built.spec, peers);
-    return check.ok ? '' : localizedRuleError(check.code);
+    const check = validateSingleRule(built.spec, peers, plat);
+    return check.ok ? '' : localizedRuleError(check.code, plat);
   };
 
   const saveEditor = async () => {
     const current = editor();
     if (!current) return;
+    const plat = targetPlatform();
     const built = buildRuleSpecFromDraft(current);
     if (!built.ok) {
-      editorError.set(localizedRuleError(built.error));
+      editorError.set(localizedRuleError(built.error, plat));
       return;
     }
     const res = current.id
       ? await props.controller.updateRule(current.id, built.spec)
       : await props.controller.addRule(built.spec, true);
     if (!res.ok) {
-      editorError.set(localizedRuleError(res.error ?? ''));
+      editorError.set(localizedRuleError(res.error ?? '', plat));
       return;
     }
     const wasEdit = Boolean(current.id);
@@ -1108,7 +1204,7 @@ function KeyboardSettings(props: {
     resetEditorTransient();
     feedback.set(
       tr(wasEdit ? 'Rule saved: {rule}' : 'Rule added: {rule}', {
-        rule: localizedFormatRule(built.spec),
+        rule: localizedFormatRule(built.spec, plat),
       }),
     );
   };
@@ -1204,7 +1300,8 @@ function KeyboardSettings(props: {
                       !state().loaded ||
                       state().busy ||
                       enabledCount() === 0 ||
-                      !state().supported
+                      !state().supported ||
+                      hasIncompatibleEnabled()
                     }
                     onPress={() => void props.controller.enableOrReapply()}
                   />
@@ -1222,13 +1319,26 @@ function KeyboardSettings(props: {
               {meta().description}
             </Text>
 
+            <If when={hasIncompatibleEnabled()}>
+              <InlineCallout
+                tone="warning"
+                message={tr('incompatible.banner', {
+                  count: state().incompatibleEnabledRuleIds.length,
+                })}
+              />
+            </If>
+
             <If when={state().needsReapply}>
               <InlineCallout
                 tone="warning"
                 message={tr('lease.needsReapply')}
                 actionLabel={tr('Re-approve & Apply')}
                 actionDisabled={
-                  !state().loaded || state().busy || enabledCount() === 0 || !state().supported
+                  !state().loaded ||
+                  state().busy ||
+                  enabledCount() === 0 ||
+                  !state().supported ||
+                  hasIncompatibleEnabled()
                 }
                 onAction={() => void props.controller.enableOrReapply()}
               />
@@ -1242,7 +1352,7 @@ function KeyboardSettings(props: {
                     ? 'danger'
                     : 'warning'
                 }
-                message={revokeMessage(state().lastRevokeReason!)}
+                message={revokeMessage(state().lastRevokeReason!, targetPlatform())}
                 dismissLabel={tr('Dismiss')}
                 onDismiss={() => props.controller.clearNotice()}
               />
@@ -1251,7 +1361,7 @@ function KeyboardSettings(props: {
             <If when={state().lastDenialReason !== null}>
               <InlineCallout
                 tone={state().lastDenialReason === 'userDenied' ? 'info' : 'danger'}
-                message={denialMessage(state().lastDenialReason!)}
+                message={denialMessage(state().lastDenialReason!, targetPlatform())}
                 dismissLabel={tr('Dismiss')}
                 onDismiss={() => props.controller.clearNotice()}
               />
@@ -1260,7 +1370,7 @@ function KeyboardSettings(props: {
             <If when={Boolean(state().error)}>
               <InlineCallout
                 tone="danger"
-                message={localizedRuleError(state().error)}
+                message={localizedRuleError(state().error, targetPlatform())}
                 dismissLabel={tr('Dismiss')}
                 onDismiss={() => props.controller.clearNotice()}
               />
@@ -1277,19 +1387,22 @@ function KeyboardSettings(props: {
           </SectionCard>
 
           {/* Quick Presets Section */}
-          <SectionCard title={tr('Quick Presets')}>
-            <View style={{ gap: 10 }}>
-              <View style={{ gap: 6 }}>
-                <Text
-                  style={{
-                    fontSize: fontSizes.caption,
-                    fontWeight: fontWeights.semibold,
-                    color: C.muted,
-                  }}
-                >
-                  {tr('Karabiner-style Presets')}
-                </Text>
-                <Each of={KARABINER_PRESETS} key={(preset: KeyPreset) => preset.id}>
+          <If when={presets().length > 0}>
+            <SectionCard title={tr('Quick Presets')}>
+              <View style={{ gap: 10 }}>
+                <View style={{ gap: 6 }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.caption,
+                      fontWeight: fontWeights.semibold,
+                      color: C.muted,
+                    }}
+                  >
+                    {targetPlatform() === 'windows'
+                      ? tr('Modifier Presets')
+                      : tr('Karabiner-style Presets')}
+                  </Text>
+                  <Each of={modifierPresets()} key={(preset: KeyPreset) => preset.id}>
                   {(preset) => {
                     const active = () => isPresetEnabled(preset(), state().rules);
                     return (
@@ -1349,7 +1462,7 @@ function KeyboardSettings(props: {
                 >
                   {tr('Shortcut Presets')}
                 </Text>
-                <Each of={SHORTCUT_PRESETS} key={(preset: KeyPreset) => preset.id}>
+                <Each of={shortcutPresets()} key={(preset: KeyPreset) => preset.id}>
                   {(preset) => {
                     const active = () => isPresetEnabled(preset(), state().rules);
                     return (
@@ -1400,6 +1513,7 @@ function KeyboardSettings(props: {
               </View>
             </View>
           </SectionCard>
+          </If>
 
           {/* Custom Rules & Editor Section */}
           <SectionCard
@@ -1411,6 +1525,7 @@ function KeyboardSettings(props: {
                 disabled={
                   !state().loaded ||
                   state().busy ||
+                  !capabilities().supportsKeyMapping ||
                   editor() !== null ||
                   state().rules.length >= MAX_RULES
                 }
@@ -1463,7 +1578,7 @@ function KeyboardSettings(props: {
                     {tr('Rule type')}
                   </Text>
                   <Each
-                    of={RULE_TYPE_OPTIONS}
+                    of={availableRuleTypes()}
                     key={(opt: (typeof RULE_TYPE_OPTIONS)[number]) => opt.kind}
                   >
                     {(opt) => {
@@ -1484,10 +1599,11 @@ function KeyboardSettings(props: {
                   </Each>
                 </View>
 
-                <If when={editor()!.kind === 'tapHold'}>
+                <If when={capabilities().supportsTapHold && editor()!.kind === 'tapHold'}>
                   <View style={{ gap: 8 }}>
                     <KeyGridPicker
                       title={tr('Source key')}
+                      platform={targetPlatform()}
                       keyCode={() => editor()!.tapHoldFromKey}
                       syncNonce={() => editorSyncNonce()}
                       allowModifiers={true}
@@ -1605,6 +1721,7 @@ function KeyboardSettings(props: {
                         <View style={{ gap: 8 }}>
                           <ChordPicker
                             title={tr('Target key')}
+                            platform={targetPlatform()}
                             keyCode={() => editor()!.aloneKey}
                             modifiers={() => editor()!.aloneModifiers}
                             syncNonce={() => editorSyncNonce()}
@@ -1702,7 +1819,7 @@ function KeyboardSettings(props: {
                             color: C.accent,
                           }}
                         >
-                          {getKeySpec(editor()!.modFromKey)?.label ?? '#' + String(editor()!.modFromKey)}
+                          {getKeyLabel(editor()!.modFromKey, targetPlatform(), 'text')}
                         </Text>
                       </View>
                       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -1712,11 +1829,17 @@ function KeyboardSettings(props: {
                         >
                           {(spec) => {
                             const selected = () => editor()!.modFromKey === spec().code;
+                            const labelText = () =>
+                              getKeyLabel(spec().code, targetPlatform(), 'text');
+                            const chipLabel = () =>
+                              targetPlatform() === 'windows'
+                                ? labelText()
+                                : spec().shortLabel + ' ' + spec().label;
                             return (
                               <ToggleChip
-                                accessibilityLabel={spec().label}
+                                accessibilityLabel={labelText()}
                                 checked={selected()}
-                                label={spec().shortLabel + ' ' + spec().label}
+                                label={chipLabel()}
                                 onChange={() => {
                                   const cur = editor();
                                   if (cur) editor.set({ ...cur, modFromKey: spec().code });
@@ -1731,6 +1854,7 @@ function KeyboardSettings(props: {
 
                     <KeyGridPicker
                       title={tr('Target key')}
+                      platform={targetPlatform()}
                       keyCode={() => editor()!.modToKey}
                       syncNonce={() => editorSyncNonce()}
                       allowModifiers={true}
@@ -1750,7 +1874,11 @@ function KeyboardSettings(props: {
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Input
                           value={equationText()}
-                          placeholder={tr('equation.placeholder')}
+                          placeholder={
+                            targetPlatform() === 'windows'
+                              ? tr('equation.placeholderWindows')
+                              : tr('equation.placeholder')
+                          }
                           onChange={(val: string) => {
                             equationText.set(val);
                             if (editorError()) editorError.set('');
@@ -1767,6 +1895,7 @@ function KeyboardSettings(props: {
 
                     <ChordPicker
                       title={tr('From')}
+                      platform={targetPlatform()}
                       keyCode={() => editor()!.fromKey}
                       modifiers={() => editor()!.fromModifiers}
                       syncNonce={() => editorSyncNonce()}
@@ -1779,6 +1908,7 @@ function KeyboardSettings(props: {
 
                     <ChordPicker
                       title={tr('To')}
+                      platform={targetPlatform()}
                       keyCode={() => editor()!.toKey}
                       modifiers={() => editor()!.toModifiers}
                       syncNonce={() => editorSyncNonce()}
@@ -1791,22 +1921,24 @@ function KeyboardSettings(props: {
                   </View>
                 </If>
 
-                <AppScopeEditor
-                  mode={() => editor()!.appScopeMode}
-                  bundleIds={() => editor()!.appBundleIds}
-                  customInput={customBundleInput}
-                  bundleError={customBundleError}
-                  onChangeMode={(appScopeMode) => {
-                    const cur = editor();
-                    if (cur) editor.set({ ...cur, appScopeMode });
-                    editorError.set('');
-                  }}
-                  onChangeBundleIds={(appBundleIds) => {
-                    const cur = editor();
-                    if (cur) editor.set({ ...cur, appBundleIds });
-                    editorError.set('');
-                  }}
-                />
+                <If when={capabilities().supportsAppConditions}>
+                  <AppScopeEditor
+                    mode={() => editor()!.appScopeMode}
+                    bundleIds={() => editor()!.appBundleIds}
+                    customInput={customBundleInput}
+                    bundleError={customBundleError}
+                    onChangeMode={(appScopeMode) => {
+                      const cur = editor();
+                      if (cur) editor.set({ ...cur, appScopeMode });
+                      editorError.set('');
+                    }}
+                    onChangeBundleIds={(appBundleIds) => {
+                      const cur = editor();
+                      if (cur) editor.set({ ...cur, appBundleIds });
+                      editorError.set('');
+                    }}
+                  />
+                </If>
 
                 <If when={Boolean(editorError() || draftValidationError())}>
                   <InlineCallout
@@ -1852,12 +1984,19 @@ function KeyboardSettings(props: {
 
             <If when={state().loaded && state().rules.length === 0 && editor() === null}>
               <View style={{ paddingVertical: 8, gap: 6 }}>
-                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
-                  {tr('No rules yet. Add a rule or turn on a quick preset above.')}
-                </Text>
-                <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                  {tr('scope.note')}
-                </Text>
+                <If when={capabilities().supportsKeyMapping}>
+                  <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                    {tr('No rules yet. Add a rule or turn on a quick preset above.')}
+                  </Text>
+                  <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                    {scopeNoteText()}
+                  </Text>
+                </If>
+                <If when={!capabilities().supportsKeyMapping}>
+                  <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                    {unsupportedDescription(targetPlatform())}
+                  </Text>
+                </If>
               </View>
             </If>
 
@@ -1865,12 +2004,18 @@ function KeyboardSettings(props: {
               {(rule) => {
                 const appSummary = () => ruleAppSummary(rule());
                 const formattedCore = () =>
-                  localizedFormatRule({
-                    ...rule(),
-                    frontmostApplicationIf: undefined,
-                    frontmostApplicationUnless: undefined,
-                  });
-                const formattedFull = () => localizedFormatRule(rule());
+                  localizedFormatRule(
+                    {
+                      ...rule(),
+                      frontmostApplicationIf: undefined,
+                      frontmostApplicationUnless: undefined,
+                    },
+                    targetPlatform(),
+                  );
+                const formattedFull = () => localizedFormatRule(rule(), targetPlatform());
+                const compat = () =>
+                  checkRulePlatformCompatibility(rule(), targetPlatform());
+                const editable = () => canEditRuleOnPlatform(rule(), capabilities());
                 return (
                   <View
                     style={{
@@ -1879,7 +2024,11 @@ function KeyboardSettings(props: {
                       borderRadius: radius(8),
                       backgroundColor: C.panel,
                       borderWidth: lineWidth(),
-                      borderColor: rule().enabled ? C.line : C.lineSoft,
+                      borderColor: !compat().compatible && rule().enabled
+                        ? C.warning
+                        : rule().enabled
+                          ? C.line
+                          : C.lineSoft,
                       flexDirection: 'row',
                       flexWrap: 'wrap',
                       alignItems: 'center',
@@ -1917,6 +2066,9 @@ function KeyboardSettings(props: {
                             {ruleKindLabel(rule().kind)}
                           </Text>
                         </View>
+                        <If when={!compat().compatible}>
+                          <StatusPill tone="warning" label={tr('incompatible.badge')} />
+                        </If>
                         <Text
                           style={{
                             fontSize: fontSizes.small,
@@ -1932,6 +2084,11 @@ function KeyboardSettings(props: {
                           {appSummary()}
                         </Text>
                       </If>
+                      <If when={!compat().compatible}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.warning }}>
+                          {localizedRuleError(compat().issues[0]!, targetPlatform())}
+                        </Text>
+                      </If>
                     </View>
 
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -1939,15 +2096,17 @@ function KeyboardSettings(props: {
                         accessibilityLabel={(rule().enabled ? tr('Disable') : tr('Enable')) + ' ' + formattedFull()}
                         checked={rule().enabled}
                         label={rule().enabled ? tr('Enabled') : tr('Disabled')}
-                        disabled={state().busy}
+                        disabled={state().busy || (!rule().enabled && !compat().compatible)}
                         onChange={() => void props.controller.toggleRule(rule().id)}
                       />
-                      <IconButton
-                        icon="edit"
-                        label={tr('Edit') + ' · ' + formattedFull()}
-                        disabled={state().busy}
-                        onPress={() => openEdit(rule())}
-                      />
+                      <If when={editable()}>
+                        <IconButton
+                          icon="edit"
+                          label={tr('Edit') + ' · ' + formattedFull()}
+                          disabled={state().busy}
+                          onPress={() => openEdit(rule())}
+                        />
+                      </If>
                       <IconButton
                         icon="trash"
                         label={tr('Delete') + ' · ' + formattedFull()}
@@ -1961,7 +2120,7 @@ function KeyboardSettings(props: {
             </Each>
 
             <If when={state().rules.length > 0}>
-              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>{tr('scope.note')}</Text>
+              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>{scopeNoteText()}</Text>
             </If>
           </SectionCard>
         </View>
@@ -1972,6 +2131,7 @@ function KeyboardSettings(props: {
 
 function KeyboardLauncherTool(props: {
   input: QuickToolInput;
+  snapshot: Signal<ControllerState>;
   controller: KeyboardController;
 }) {
   const keywords = () => localizedKeywords(LAUNCHER_BASE_KEYWORDS, 'launcher.keywords');
@@ -1987,7 +2147,7 @@ function KeyboardLauncherTool(props: {
           if (props.input.openSettings) {
             props.input.openSettings();
           } else {
-            props.input.report(tr('status.unsupportedDesc'));
+            props.input.report(unsupportedDescription(props.snapshot().platform));
           }
         },
       },
@@ -1995,14 +2155,39 @@ function KeyboardLauncherTool(props: {
     items: () => {
       const expr = afterKeyword(props.input.query(), keywords());
       if (!expr) return [];
-      const parsed = parseEquation(expr);
+      const current = props.snapshot();
+      if (!current.supported) {
+        const detail = unsupportedDescription(current.platform);
+        return [
+          {
+            id: 'unsupported-host',
+            title: tr('Remap keys'),
+            detail,
+            icon: 'symbol',
+            source: tr('Keyboard Tools'),
+            action: tr('Remap keys'),
+            match: 1,
+            privateQuery: true,
+            run: () => {
+              if (props.input.openSettings) {
+                props.input.openSettings();
+              } else {
+                props.input.report(detail);
+              }
+            },
+          },
+        ];
+      }
+      const parsed = parseEquation(expr, current.platform);
       if (!parsed.ok) {
         const detail =
           parsed.reason === 'unsupportedKey'
             ? tr('err.unsupportedKey', { token: parsed.token ?? '' })
             : parsed.reason === 'selfLoop'
               ? tr('err.selfLoop')
-              : tr('err.invalidEquation');
+              : current.platform === 'windows'
+                ? tr('err.invalidEquationWindows')
+                : tr('err.invalidEquation');
         return [
           {
             id: 'invalid-equation',
@@ -2019,7 +2204,26 @@ function KeyboardLauncherTool(props: {
           },
         ];
       }
-      const formatted = localizedFormatRule(parsed.rule);
+      const compat = checkRulePlatformCompatibility(parsed.rule, current.platform);
+      if (!compat.compatible) {
+        const detail = localizedRuleError(compat.issues[0]!, current.platform);
+        return [
+          {
+            id: 'incompatible-equation',
+            title: tr('Add rule'),
+            detail,
+            icon: 'symbol',
+            source: tr('Keyboard Tools'),
+            action: tr('Remap keys'),
+            match: 1,
+            privateQuery: true,
+            run: () => {
+              props.input.report(detail);
+            },
+          },
+        ];
+      }
+      const formatted = localizedFormatRule(parsed.rule, current.platform);
       return [
         {
           id: 'add-equation',
@@ -2033,7 +2237,7 @@ function KeyboardLauncherTool(props: {
           run: () => {
             void props.controller.addRule(parsed.rule, true).then((res) => {
               if (!res.ok) {
-                props.input.report(localizedRuleError(res.error ?? ''));
+                props.input.report(localizedRuleError(res.error ?? '', current.platform));
               } else if (props.input.openSettings) {
                 props.input.openSettings();
               } else {
@@ -2050,12 +2254,17 @@ function KeyboardLauncherTool(props: {
 }
 
 export function activate(context: UiActivationContext) {
+  const capabilities = getPlatformCapabilities(platform.os);
   const controller = createKeyboardController({
+    platform: platform.os,
     leases: context.desktop?.leases,
     keyMapping: context.desktop?.keyMapping,
     storage: Storage,
     storageKey: STORAGE_KEY,
-    formatSummary: (count) => tr('lease.summary', { count }),
+    formatSummary: (count) =>
+      capabilities.platform === 'windows'
+        ? tr('lease.summaryWindows', { count })
+        : tr('lease.summary', { count }),
     formatMoreRules: (count) => tr('lease.moreRules', { count }),
   });
 
@@ -2092,8 +2301,13 @@ export function activate(context: UiActivationContext) {
         kind: 'view' as const,
         contract: 'maka.quick-launcher.tool',
         render: ({ input }: { input: QuickToolInput }): JSX.Element | null =>
-          platform.os === 'macos' && platform.idiom !== 'terminal' ? (
-            <KeyboardLauncherTool input={input} controller={controller} />
+          getPlatformCapabilities(platform.os).supportsKeyMapping &&
+          platform.idiom !== 'terminal' ? (
+            <KeyboardLauncherTool
+              input={input}
+              snapshot={snapshot}
+              controller={controller}
+            />
           ) : null,
       },
     },

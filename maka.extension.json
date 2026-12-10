@@ -3,7 +3,7 @@
   "id": "maka.keyboard",
   "version": "0.4.1",
   "displayName": "Keyboard Tools",
-  "description": "Karabiner-style global keyboard remapping on macOS with Caps Lock Tap-Hold, Hyper key, left/right modifiers, and per-app rules.",
+  "description": "Global keyboard remapping on macOS and Windows with modifier remaps, shortcut presets, plus Tap-Hold, Hyper key, and per-app rules on macOS.",
   "icon": "command",
   "application": {
     "ui": {
@@ -48,47 +48,47 @@
   "localizations": {
     "zh-CN": {
       "displayName": "键盘工具",
-      "description": "在 macOS 版 Maka 中实现 Karabiner 风格全局改键，支持 Caps Lock 轻按/长按、Hyper 键、独立左右修饰键与按应用生效过滤。"
+      "description": "在 macOS 与 Windows 版 Maka 中实现全局改键，支持修饰键重映射与快捷键预设，并在 macOS 上支持 Caps Lock 轻按/长按、Hyper 键与按应用过滤。"
     },
     "zh-TW": {
       "displayName": "鍵盤工具",
-      "description": "在 macOS 版 Maka 中實現 Karabiner 風格全域改鍵，支援 Caps Lock 輕按/長按、Hyper 鍵、獨立左右修飾鍵與依應用程式生效過濾。"
+      "description": "在 macOS 與 Windows 版 Maka 中實現全域改鍵，支援修飾鍵重映射與快捷鍵預設，並在 macOS 上支援 Caps Lock 輕按/長按、Hyper 鍵與依應用程式過濾。"
     },
     "zh-HK": {
       "displayName": "鍵盤工具",
-      "description": "在 macOS 版 Maka 中實現 Karabiner 風格全域改鍵，支援 Caps Lock 輕按/長按、Hyper 鍵、獨立左右修飾鍵與按應用程式生效過濾。"
+      "description": "在 macOS 與 Windows 版 Maka 中實現全域改鍵，支援修飾鍵重映射與快捷鍵預設，並在 macOS 上支援 Caps Lock 輕按/長按、Hyper 鍵與按應用程式過濾。"
     },
     "ja": {
       "displayName": "キーボードツール",
-      "description": "macOS 版 Maka で Caps Lock タップ/長押し、Hyper キー、左右独立修飾キー、アプリ別条件に対応する Karabiner 風キー割り当てを提供します。"
+      "description": "macOS および Windows 版 Maka で修飾キー割り当てとショートカットプリセットを提供し、macOS ではタップ/長押し、Hyper キー、アプリ別条件にも対応します。"
     },
     "ko": {
       "displayName": "키보드 도구",
-      "description": "macOS용 Maka에서 Caps Lock 탭/길게 누르기, Hyper 키, 좌/우 독립 보조 키 및 앱별 조건을 지원하는 Karabiner 스타일 전역 키 재매핑을 제공합니다."
+      "description": "macOS 및 Windows용 Maka에서 보조 키 재매핑과 단축키 프리셋을 제공하며, macOS에서는 탭/길게 누르기, Hyper 키, 앱별 조건을 지원합니다."
     },
     "es": {
       "displayName": "Herramientas de teclado",
-      "description": "Reasignación global de teclado estilo Karabiner en macOS con toque/mantener de Bloq Mayús, tecla Hyper, modificadores izq./der. y reglas por aplicación."
+      "description": "Reasignación global de teclado en macOS y Windows con modificadores y preajustes de atajos, además de toque/mantener, tecla Hyper y filtros por aplicación en macOS."
     },
     "fr": {
       "displayName": "Outils clavier",
-      "description": "Réaffectation globale du clavier style Karabiner sur macOS avec appui court/maintien de Verr. Maj, touche Hyper, modificateurs gauche/droite et filtres par application."
+      "description": "Réaffectation globale du clavier sur macOS et Windows avec modificateurs et préréglages de raccourcis, plus appui court/maintien, touche Hyper et filtres par application sur macOS."
     },
     "de": {
       "displayName": "Tastaturwerkzeuge",
-      "description": "Globale Tastatur-Neubelegung im Karabiner-Stil für macOS mit Tippen/Halten der Feststelltaste, Hyper-Taste, linken/rechten Sondertasten und App-Regeln."
+      "description": "Globale Tastatur-Neubelegung unter macOS und Windows mit Sondertasten und Tastenkürzel-Vorlagen sowie Tippen/Halten, Hyper-Taste und App-Regeln unter macOS."
     },
     "pt-BR": {
       "displayName": "Ferramentas de teclado",
-      "description": "Remapeamento global de teclado estilo Karabiner no macOS com toque/segurar do Caps Lock, tecla Hyper, modificadores esq./dir. e regras por aplicativo."
+      "description": "Remapeamento global de teclado no macOS e Windows com modificadores e predefinições de atalhos, além de toque/segurar, tecla Hyper e filtros por aplicativo no macOS."
     },
     "ru": {
       "displayName": "Инструменты клавиатуры",
-      "description": "Глобальное переназначение клавиш в стиле Karabiner для macOS: короткое нажатие/удержание Caps Lock, клавиша Hyper, левые/правые модификаторы и условия по приложениям."
+      "description": "Глобальное переназначение клавиш в macOS и Windows с модификаторами и наборами сочетаний, а также нажатием/удержанием, клавишей Hyper и фильтрами по приложениям в macOS."
     },
     "it": {
       "displayName": "Strumenti tastiera",
-      "description": "Riassegnazione globale della tastiera in stile Karabiner su macOS con tocco/pressione di Bloc Maiusc, tasto Hyper, modificatori sx/dx e regole per app."
+      "description": "Riassegnazione globale della tastiera su macOS e Windows con modificatori e preset di scorciatoie, oltre a tocco/pressione, tasto Hyper e filtri per app su macOS."
     }
   }
 }

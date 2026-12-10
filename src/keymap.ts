@@ -44,17 +44,45 @@ export const MOD_COMMAND = 8;
 export const MOD_HYPER = MOD_SHIFT | MOD_CONTROL | MOD_OPTION | MOD_COMMAND;
 export const MAX_MODIFIERS = 15;
 
-// Carbon virtual key codes for CapsLock & independent left/right modifiers (#7724)
+// Canonical virtual key codes shared across macOS and Windows (#7724 / #7794)
+export const KEY_RETURN = 0x24; // 36
+export const KEY_L = 0x25; // 37
+export const KEY_DELETE = 0x33; // 51 (macOS Delete / Windows Backspace)
 export const KEY_ESCAPE = 0x35; // 53
-export const KEY_RIGHT_COMMAND = 0x36; // 54
-export const KEY_LEFT_COMMAND = 0x37; // 55
+export const KEY_RIGHT_COMMAND = 0x36; // 54 (macOS Right Cmd / Windows Right Win)
+export const KEY_LEFT_COMMAND = 0x37; // 55 (macOS Left Cmd / Windows Left Win)
 export const KEY_LEFT_SHIFT = 0x38; // 56
 export const KEY_CAPS_LOCK = 0x39; // 57
-export const KEY_LEFT_OPTION = 0x3a; // 58
+export const KEY_LEFT_OPTION = 0x3a; // 58 (macOS Left Option / Windows Left Alt)
 export const KEY_LEFT_CONTROL = 0x3b; // 59
 export const KEY_RIGHT_SHIFT = 0x3c; // 60
-export const KEY_RIGHT_OPTION = 0x3d; // 61
+export const KEY_RIGHT_OPTION = 0x3d; // 61 (macOS Right Option / Windows Right Alt)
 export const KEY_RIGHT_CONTROL = 0x3e; // 62
+export const KEY_FORWARD_DELETE = 0x75; // 117 (macOS Fwd Del / Windows Delete)
+
+export type KeyMappingPlatform = 'macos' | 'windows' | 'unsupported';
+
+export interface PlatformCapabilities {
+  readonly platform: KeyMappingPlatform;
+  readonly supportsKeyMapping: boolean;
+  readonly supportsTapHold: boolean;
+  readonly supportsAppConditions: boolean;
+  readonly hasReservedSystemChords: boolean;
+  readonly requiresOsPermissions: boolean;
+}
+
+export type WindowsReservedChordCode = 'windowsReservedCtrlAltDel' | 'windowsReservedWinL';
+
+export type RulePlatformIssueCode =
+  | 'platformUnsupported'
+  | 'windowsTapHoldUnsupported'
+  | 'windowsAppConditionUnsupported'
+  | WindowsReservedChordCode;
+
+export interface RuleCompatibilityResult {
+  readonly compatible: boolean;
+  readonly issues: readonly RulePlatformIssueCode[];
+}
 
 // Side-specific modifier bitmask matching state_machine.rs
 const SIDE_LEFT_SHIFT = 1 << 0;
@@ -195,7 +223,8 @@ export type CompileRuleErrorCode =
   | 'duplicateRule'
   | 'conflictingRule'
   | 'tooManyAppConditions'
-  | 'invalidBundleId';
+  | 'invalidBundleId'
+  | RulePlatformIssueCode;
 
 export type CompileRulesResult =
   | ({ readonly ok: true } & CompiledKeyMappingPayload)
@@ -253,7 +282,17 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     label: 'Left Option',
     shortLabel: 'L⌥',
     category: 'modifiers',
-    aliases: ['lopt', 'lalt', 'leftopt', 'leftalt', 'left_option', 'left-option', 'leftoption'],
+    aliases: [
+      'lopt',
+      'lalt',
+      'leftopt',
+      'leftalt',
+      'left_alt',
+      'left-alt',
+      'left_option',
+      'left-option',
+      'leftoption',
+    ],
   },
   {
     code: KEY_RIGHT_OPTION,
@@ -261,7 +300,17 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     label: 'Right Option',
     shortLabel: 'R⌥',
     category: 'modifiers',
-    aliases: ['ropt', 'ralt', 'rightopt', 'rightalt', 'right_option', 'right-option', 'rightoption'],
+    aliases: [
+      'ropt',
+      'ralt',
+      'rightopt',
+      'rightalt',
+      'right_alt',
+      'right-alt',
+      'right_option',
+      'right-option',
+      'rightoption',
+    ],
   },
   {
     code: KEY_LEFT_SHIFT,
@@ -285,7 +334,19 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     label: 'Left Cmd',
     shortLabel: 'L⌘',
     category: 'modifiers',
-    aliases: ['lcmd', 'leftcmd', 'left_cmd', 'left-cmd', 'leftcommand', 'left_command', 'left-command'],
+    aliases: [
+      'lcmd',
+      'leftcmd',
+      'left_cmd',
+      'left-cmd',
+      'leftcommand',
+      'left_command',
+      'left-command',
+      'lwin',
+      'leftwin',
+      'left_win',
+      'left-win',
+    ],
   },
   {
     code: KEY_RIGHT_COMMAND,
@@ -293,7 +354,19 @@ export const SUPPORTED_KEYS: readonly SupportedKeySpec[] = [
     label: 'Right Cmd',
     shortLabel: 'R⌘',
     category: 'modifiers',
-    aliases: ['rcmd', 'rightcmd', 'right_cmd', 'right-cmd', 'rightcommand', 'right_command', 'right-command'],
+    aliases: [
+      'rcmd',
+      'rightcmd',
+      'right_cmd',
+      'right-cmd',
+      'rightcommand',
+      'right_command',
+      'right-command',
+      'rwin',
+      'rightwin',
+      'right_win',
+      'right-win',
+    ],
   },
 
   // Letters A-Z (26)
@@ -513,6 +586,9 @@ const MODIFIER_ALIASES: Record<string, number> = {
   '⌥': MOD_OPTION,
   cmd: MOD_COMMAND,
   command: MOD_COMMAND,
+  win: MOD_COMMAND,
+  windows: MOD_COMMAND,
+  '⊞': MOD_COMMAND,
   meta: MOD_COMMAND,
   super: MOD_COMMAND,
   '⌘': MOD_COMMAND,
@@ -536,12 +612,99 @@ const KNOWN_UNSUPPORTED_KEYS = new Set<string>([
   'mute',
 ]);
 
-export const MODIFIER_OPTIONS = [
+export interface ModifierOptionSpec {
+  readonly bit: number;
+  readonly name: string;
+  readonly symbol: string;
+}
+
+export const MODIFIER_OPTIONS: readonly ModifierOptionSpec[] = [
   { bit: MOD_CONTROL, name: 'Ctrl', symbol: '⌃' },
   { bit: MOD_OPTION, name: 'Option', symbol: '⌥' },
   { bit: MOD_SHIFT, name: 'Shift', symbol: '⇧' },
   { bit: MOD_COMMAND, name: 'Cmd', symbol: '⌘' },
 ] as const;
+
+export const WINDOWS_MODIFIER_OPTIONS: readonly ModifierOptionSpec[] = [
+  { bit: MOD_CONTROL, name: 'Ctrl', symbol: 'Ctrl' },
+  { bit: MOD_OPTION, name: 'Alt', symbol: 'Alt' },
+  { bit: MOD_SHIFT, name: 'Shift', symbol: 'Shift' },
+  { bit: MOD_COMMAND, name: 'Win', symbol: 'Win' },
+] as const;
+
+const WINDOWS_KEY_LABELS: Readonly<Record<number, { readonly label: string; readonly shortLabel: string }>> = {
+  [KEY_CAPS_LOCK]: { label: 'Caps Lock', shortLabel: 'Caps' },
+  [KEY_LEFT_CONTROL]: { label: 'Left Ctrl', shortLabel: 'LCtrl' },
+  [KEY_RIGHT_CONTROL]: { label: 'Right Ctrl', shortLabel: 'RCtrl' },
+  [KEY_LEFT_OPTION]: { label: 'Left Alt', shortLabel: 'LAlt' },
+  [KEY_RIGHT_OPTION]: { label: 'Right Alt', shortLabel: 'RAlt' },
+  [KEY_LEFT_SHIFT]: { label: 'Left Shift', shortLabel: 'LShift' },
+  [KEY_RIGHT_SHIFT]: { label: 'Right Shift', shortLabel: 'RShift' },
+  [KEY_LEFT_COMMAND]: { label: 'Left Win', shortLabel: 'LWin' },
+  [KEY_RIGHT_COMMAND]: { label: 'Right Win', shortLabel: 'RWin' },
+  [KEY_RETURN]: { label: 'Enter', shortLabel: '↵' },
+  [KEY_DELETE]: { label: 'Backspace', shortLabel: '⌫' },
+  [KEY_FORWARD_DELETE]: { label: 'Delete', shortLabel: 'Del' },
+};
+
+export function normalizePlatformOs(os: string | undefined | null): KeyMappingPlatform {
+  if (os === 'macos') return 'macos';
+  if (os === 'windows') return 'windows';
+  return 'unsupported';
+}
+
+export function getPlatformCapabilities(os: string | undefined | null): PlatformCapabilities {
+  const platform = normalizePlatformOs(os);
+  if (platform === 'macos') {
+    return {
+      platform: 'macos',
+      supportsKeyMapping: true,
+      supportsTapHold: true,
+      supportsAppConditions: true,
+      hasReservedSystemChords: false,
+      requiresOsPermissions: true,
+    };
+  }
+  if (platform === 'windows') {
+    return {
+      platform: 'windows',
+      supportsKeyMapping: true,
+      supportsTapHold: false,
+      supportsAppConditions: false,
+      hasReservedSystemChords: true,
+      requiresOsPermissions: false,
+    };
+  }
+  return {
+    platform: 'unsupported',
+    supportsKeyMapping: false,
+    supportsTapHold: false,
+    supportsAppConditions: false,
+    hasReservedSystemChords: false,
+    requiresOsPermissions: false,
+  };
+}
+
+export function getModifierOptions(
+  platform: KeyMappingPlatform = 'macos',
+): readonly ModifierOptionSpec[] {
+  return platform === 'windows' ? WINDOWS_MODIFIER_OPTIONS : MODIFIER_OPTIONS;
+}
+
+export function getKeyLabel(
+  code: number,
+  platform: KeyMappingPlatform = 'macos',
+  style: 'text' | 'symbols' = 'text',
+): string {
+  if (platform === 'windows') {
+    const winOverride = WINDOWS_KEY_LABELS[code];
+    if (winOverride) {
+      return style === 'symbols' ? winOverride.shortLabel : winOverride.label;
+    }
+  }
+  const spec = KEY_BY_CODE.get(code);
+  return spec ? (style === 'symbols' ? spec.shortLabel : spec.label) : `#${code}`;
+}
 
 export const COMMON_APP_BUNDLES: readonly CommonAppBundle[] = [
   { bundleId: 'com.apple.Terminal', name: 'Terminal' },
@@ -675,6 +838,97 @@ export const KEY_PRESETS: readonly KeyPreset[] = [
     ],
   },
 ];
+
+export const WINDOWS_KEY_PRESETS: readonly KeyPreset[] = [
+  {
+    id: 'capslock-to-esc',
+    group: 'karabiner',
+    titleKey: 'Caps Lock → Esc',
+    descriptionKey: 'Remap Caps Lock directly to Escape in standard desktop windows.',
+    rules: [
+      {
+        kind: 'modifier',
+        fromKey: KEY_CAPS_LOCK,
+        toKey: KEY_ESCAPE,
+      },
+    ],
+  },
+  {
+    id: 'capslock-to-ctrl',
+    group: 'karabiner',
+    titleKey: 'Caps Lock → Left Ctrl',
+    descriptionKey: 'Remap Caps Lock directly to Left Control everywhere.',
+    rules: [
+      {
+        kind: 'modifier',
+        fromKey: KEY_CAPS_LOCK,
+        toKey: KEY_LEFT_CONTROL,
+      },
+    ],
+  },
+  {
+    id: 'rwin-to-ralt',
+    group: 'karabiner',
+    titleKey: 'Right Win → Right Alt',
+    descriptionKey: 'Turn Right Win into an independent Right Alt key.',
+    rules: [
+      {
+        kind: 'modifier',
+        fromKey: KEY_RIGHT_COMMAND,
+        toKey: KEY_RIGHT_OPTION,
+      },
+    ],
+  },
+  {
+    id: 'vim-arrows',
+    group: 'shortcuts',
+    titleKey: 'Vim Arrows (Ctrl+H/J/K/L)',
+    descriptionKey: 'Map Ctrl+H/J/K/L to Left, Down, Up, and Right arrow keys.',
+    rules: [
+      { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x26, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x28, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x25, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 },
+    ],
+  },
+  {
+    id: 'emacs-arrows',
+    group: 'shortcuts',
+    titleKey: 'Emacs Navigation (Ctrl+P/N/B/F)',
+    descriptionKey: 'Map Ctrl+P/N/B/F to Up, Down, Left, and Right arrow keys.',
+    rules: [
+      { kind: 'chord', fromKey: 0x23, fromModifiers: MOD_CONTROL, toKey: 0x7e, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x2d, fromModifiers: MOD_CONTROL, toKey: 0x7d, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x0b, fromModifiers: MOD_CONTROL, toKey: 0x7b, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x03, fromModifiers: MOD_CONTROL, toKey: 0x7c, toModifiers: 0 },
+    ],
+  },
+  {
+    id: 'quick-escape',
+    group: 'shortcuts',
+    titleKey: 'Quick Escape (Ctrl+G → Esc)',
+    descriptionKey: 'Trigger Escape from the home row with Ctrl+G.',
+    rules: [
+      { kind: 'chord', fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: KEY_ESCAPE, toModifiers: 0 },
+    ],
+  },
+  {
+    id: 'terminal-edit-windows',
+    group: 'shortcuts',
+    titleKey: 'Terminal Edit (Ctrl+H → Backspace, Ctrl+M → Enter)',
+    descriptionKey: 'Use classic Ctrl+H for Backspace and Ctrl+M for Enter.',
+    rules: [
+      { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: KEY_DELETE, toModifiers: 0 },
+      { kind: 'chord', fromKey: 0x2e, fromModifiers: MOD_CONTROL, toKey: KEY_RETURN, toModifiers: 0 },
+    ],
+  },
+];
+
+export function getPresetsForPlatform(platform: KeyMappingPlatform = 'macos'): readonly KeyPreset[] {
+  if (platform === 'windows') return WINDOWS_KEY_PRESETS;
+  if (platform === 'macos') return KEY_PRESETS;
+  return [];
+}
 
 export function sideMaskForKey(code: number): number {
   switch (code) {
@@ -827,19 +1081,16 @@ export function conditionKeyForRule(cond: KeyMappingAppCondition): string {
   return conditionKeyFromLists(res.ifList, res.unlessList);
 }
 
-function attachCondition<T extends Record<string, unknown>>(
+function attachCondition<T extends object>(
   base: T,
   ifList: readonly string[],
   unlessList: readonly string[],
 ): T & KeyMappingAppCondition {
-  const out: Record<string, unknown> = { ...base };
-  if (ifList.length > 0) {
-    out.frontmostApplicationIf = [...ifList];
-  }
-  if (unlessList.length > 0) {
-    out.frontmostApplicationUnless = [...unlessList];
-  }
-  return out as T & KeyMappingAppCondition;
+  return {
+    ...base,
+    ...(ifList.length > 0 ? { frontmostApplicationIf: [...ifList] } : {}),
+    ...(unlessList.length > 0 ? { frontmostApplicationUnless: [...unlessList] } : {}),
+  };
 }
 
 export function formatAppDisplayName(bundleId: string): string {
@@ -870,6 +1121,7 @@ export interface RuleFormatLabels {
   readonly tap?: string;
   readonly hold?: string;
   readonly hyper?: string;
+  readonly platform?: KeyMappingPlatform;
   readonly onlyIn?: (apps: string) => string;
   readonly exceptIn?: (apps: string) => string;
 }
@@ -878,41 +1130,56 @@ export function formatModifierMask(
   mask: number,
   style: 'text' | 'symbols' = 'text',
   hyperLabel?: string,
+  platform: KeyMappingPlatform = 'macos',
 ): string {
+  const isWindows = platform === 'windows';
   if (mask === MOD_HYPER) {
+    if (isWindows) {
+      return hyperLabel ?? 'Hyper (Ctrl+Alt+Shift+Win)';
+    }
     return style === 'symbols' ? '⌃⌥⇧⌘' : (hyperLabel ?? 'Hyper (Ctrl+Option+Shift+Cmd)');
   }
   const parts: string[] = [];
-  if (mask & MOD_CONTROL) parts.push(style === 'symbols' ? '⌃' : 'Ctrl');
-  if (mask & MOD_OPTION) parts.push(style === 'symbols' ? '⌥' : 'Option');
-  if (mask & MOD_SHIFT) parts.push(style === 'symbols' ? '⇧' : 'Shift');
-  if (mask & MOD_COMMAND) parts.push(style === 'symbols' ? '⌘' : 'Cmd');
-  return style === 'symbols' ? parts.join('') : parts.join('+');
+  if (mask & MOD_CONTROL) parts.push(!isWindows && style === 'symbols' ? '⌃' : 'Ctrl');
+  if (mask & MOD_OPTION) {
+    parts.push(isWindows ? 'Alt' : style === 'symbols' ? '⌥' : 'Option');
+  }
+  if (mask & MOD_SHIFT) parts.push(!isWindows && style === 'symbols' ? '⇧' : 'Shift');
+  if (mask & MOD_COMMAND) {
+    parts.push(isWindows ? 'Win' : style === 'symbols' ? '⌘' : 'Cmd');
+  }
+  return !isWindows && style === 'symbols' ? parts.join('') : parts.join('+');
 }
 
-export function formatHeldKeys(keys: readonly number[], style: 'text' | 'symbols' = 'text'): string {
+export function formatHeldKeys(
+  keys: readonly number[],
+  style: 'text' | 'symbols' = 'text',
+  platform: KeyMappingPlatform = 'macos',
+): string {
   const sorted = [...keys].sort((a, b) => a - b);
   return sorted
-    .map((code) => {
-      const spec = getKeySpec(code);
-      return spec ? (style === 'symbols' ? spec.shortLabel : spec.label) : `#${code}`;
-    })
-    .join(style === 'symbols' ? '' : '+');
+    .map((code) => getKeyLabel(code, platform, style))
+    .join(platform !== 'windows' && style === 'symbols' ? '' : '+');
 }
 
 export function formatChord(
   key: number,
   modifiers: number,
   style: 'text' | 'symbols' = 'text',
+  platform: KeyMappingPlatform = 'macos',
 ): string {
-  const spec = getKeySpec(key);
-  const keyLabel = spec ? (style === 'symbols' ? spec.shortLabel : spec.label) : `#${key}`;
+  const isWindows = platform === 'windows';
+  const keyLabel = getKeyLabel(key, platform, style);
   const parts: string[] = [];
-  if (modifiers & MOD_CONTROL) parts.push(style === 'symbols' ? '⌃' : 'Ctrl');
-  if (modifiers & MOD_OPTION) parts.push(style === 'symbols' ? '⌥' : 'Option');
-  if (modifiers & MOD_SHIFT) parts.push(style === 'symbols' ? '⇧' : 'Shift');
-  if (modifiers & MOD_COMMAND) parts.push(style === 'symbols' ? '⌘' : 'Cmd');
-  if (style === 'symbols') {
+  if (modifiers & MOD_CONTROL) parts.push(!isWindows && style === 'symbols' ? '⌃' : 'Ctrl');
+  if (modifiers & MOD_OPTION) {
+    parts.push(isWindows ? 'Alt' : style === 'symbols' ? '⌥' : 'Option');
+  }
+  if (modifiers & MOD_SHIFT) parts.push(!isWindows && style === 'symbols' ? '⇧' : 'Shift');
+  if (modifiers & MOD_COMMAND) {
+    parts.push(isWindows ? 'Win' : style === 'symbols' ? '⌘' : 'Cmd');
+  }
+  if (!isWindows && style === 'symbols') {
     return `${parts.join('')}${keyLabel}`;
   }
   parts.push(keyLabel);
@@ -925,26 +1192,24 @@ export function formatRule(
   labels?: RuleFormatLabels,
 ): string {
   const rule = normalizeRuleInput(input);
+  const platform = labels?.platform ?? 'macos';
   let core: string;
   if (rule.kind === 'chord') {
-    core = `${formatChord(rule.fromKey, rule.fromModifiers, style)} → ${formatChord(rule.toKey, rule.toModifiers, style)}`;
+    core = `${formatChord(rule.fromKey, rule.fromModifiers, style, platform)} → ${formatChord(rule.toKey, rule.toModifiers, style, platform)}`;
   } else if (rule.kind === 'modifier') {
-    const fromSpec = getKeySpec(rule.fromKey);
-    const toSpec = getKeySpec(rule.toKey);
-    const fromLabel = fromSpec ? (style === 'symbols' ? fromSpec.shortLabel : fromSpec.label) : `#${rule.fromKey}`;
-    const toLabel = toSpec ? (style === 'symbols' ? toSpec.shortLabel : toSpec.label) : `#${rule.toKey}`;
+    const fromLabel = getKeyLabel(rule.fromKey, platform, style);
+    const toLabel = getKeyLabel(rule.toKey, platform, style);
     core = `${fromLabel} → ${toLabel}`;
   } else {
-    const fromSpec = getKeySpec(rule.fromKey);
-    const fromLabel = fromSpec ? (style === 'symbols' ? fromSpec.shortLabel : fromSpec.label) : `#${rule.fromKey}`;
+    const fromLabel = getKeyLabel(rule.fromKey, platform, style);
     const heldLabel =
       rule.toWhileHeldKeys && rule.toWhileHeldKeys.length > 0
-        ? formatHeldKeys(rule.toWhileHeldKeys, style)
-        : formatModifierMask(rule.toWhileHeld ?? 0, style, labels?.hyper);
+        ? formatHeldKeys(rule.toWhileHeldKeys, style, platform)
+        : formatModifierMask(rule.toWhileHeld ?? 0, style, labels?.hyper, platform);
     const tapWord = labels?.tap ?? 'Tap';
     const holdWord = labels?.hold ?? 'Hold';
     const tapPart = rule.toIfAlone
-      ? `${tapWord} ${formatChord(rule.toIfAlone.key, rule.toIfAlone.modifiers ?? 0, style)} / `
+      ? `${tapWord} ${formatChord(rule.toIfAlone.key, rule.toIfAlone.modifiers ?? 0, style, platform)} / `
       : '';
     core = `${fromLabel} → ${tapPart}${holdWord} ${heldLabel}`;
   }
@@ -952,18 +1217,17 @@ export function formatRule(
   return appSummary ? `${core} [${appSummary}]` : core;
 }
 
-/**
- * Formats a chord or standalone modifier rule into a round-trippable equation string
- * stripped of app conditions (e.g. "Ctrl+J = PageUp" or "Caps Lock = Left Ctrl").
- */
-export function formatRuleEquation(input: RuleInput): string {
+export function formatRuleEquation(
+  input: RuleInput,
+  platform: KeyMappingPlatform = 'macos',
+): string {
   const rule = normalizeRuleInput(input);
   if (rule.kind === 'chord') {
-    return `${formatChord(rule.fromKey, rule.fromModifiers, 'text')} = ${formatChord(rule.toKey, rule.toModifiers, 'text')}`;
+    return `${formatChord(rule.fromKey, rule.fromModifiers, 'text', platform)} = ${formatChord(rule.toKey, rule.toModifiers, 'text', platform)}`;
   }
   if (rule.kind === 'modifier') {
-    const fromLabel = getKeySpec(rule.fromKey)?.label ?? `#${rule.fromKey}`;
-    const toLabel = getKeySpec(rule.toKey)?.label ?? `#${rule.toKey}`;
+    const fromLabel = getKeyLabel(rule.fromKey, platform, 'text');
+    const toLabel = getKeyLabel(rule.toKey, platform, 'text');
     return `${fromLabel} = ${toLabel}`;
   }
   return '';
@@ -1058,9 +1322,61 @@ export function rulesConflict(aInput: RuleInput, bInput: RuleInput): boolean {
   return false;
 }
 
+export function getReservedWindowsChord(
+  key: number,
+  modifiers: number,
+): WindowsReservedChordCode | null {
+  if (
+    key === KEY_FORWARD_DELETE &&
+    (modifiers & (MOD_CONTROL | MOD_OPTION)) === (MOD_CONTROL | MOD_OPTION)
+  ) {
+    return 'windowsReservedCtrlAltDel';
+  }
+  if (key === KEY_L && modifiers === MOD_COMMAND) {
+    return 'windowsReservedWinL';
+  }
+  return null;
+}
+
+export function checkRulePlatformCompatibility(
+  input: RuleInput,
+  platform: KeyMappingPlatform,
+): RuleCompatibilityResult {
+  if (platform === 'unsupported') {
+    return { compatible: false, issues: ['platformUnsupported'] };
+  }
+  if (platform === 'macos') {
+    return { compatible: true, issues: [] };
+  }
+  const rule = normalizeRuleInput(input);
+  const issues: RulePlatformIssueCode[] = [];
+  const pushUnique = (code: RulePlatformIssueCode) => {
+    if (!issues.includes(code)) issues.push(code);
+  };
+
+  if (rule.kind === 'tapHold') {
+    pushUnique('windowsTapHoldUnsupported');
+  }
+  // Never drop frontmostApplicationIf/Unless on Windows: stripping app filters would silently widen rule scope globally.
+  if (
+    (rule.frontmostApplicationIf && rule.frontmostApplicationIf.length > 0) ||
+    (rule.frontmostApplicationUnless && rule.frontmostApplicationUnless.length > 0)
+  ) {
+    pushUnique('windowsAppConditionUnsupported');
+  }
+  if (rule.kind === 'chord') {
+    const fromReserved = getReservedWindowsChord(rule.fromKey, rule.fromModifiers);
+    if (fromReserved) pushUnique(fromReserved);
+    const toReserved = getReservedWindowsChord(rule.toKey, rule.toModifiers);
+    if (toReserved) pushUnique(toReserved);
+  }
+  return { compatible: issues.length === 0, issues };
+}
+
 export function validateSingleRule(
   input: RuleInput,
   existingRules: readonly RuleInput[] = [],
+  platform: KeyMappingPlatform = 'macos',
 ): { readonly ok: true } | { readonly ok: false; readonly code: CompileRuleErrorCode } {
   const rule = normalizeRuleInput(input);
   const cond = normalizeCondition(rule);
@@ -1110,6 +1426,11 @@ export function validateSingleRule(
     }
   }
 
+  const compat = checkRulePlatformCompatibility(rule, platform);
+  if (!compat.compatible) {
+    return { ok: false, code: compat.issues[0]! };
+  }
+
   for (const peerInput of existingRules) {
     const peer = normalizeRuleInput(peerInput);
     if (rulesConflict(rule, peer)) {
@@ -1127,9 +1448,12 @@ export function validateSingleRule(
 }
 
 /**
- * Mirrors CompiledRuleSet::compile_v2 in products/maka/desktop-shell/src/key_mapping.rs (#7724).
+ * Mirrors CompiledRuleSet::compile_v2 and Windows validate_windows_mvp_rules (#7724 / #7794).
  */
-export function compileActiveRules(inputs: readonly RuleInput[]): CompileRulesResult {
+export function compileActiveRules(
+  inputs: readonly RuleInput[],
+  platform: KeyMappingPlatform = 'macos',
+): CompileRulesResult {
   if (inputs.length === 0) {
     return { ok: false, code: 'empty', message: 'At least one enabled rule is required.' };
   }
@@ -1138,6 +1462,13 @@ export function compileActiveRules(inputs: readonly RuleInput[]): CompileRulesRe
       ok: false,
       code: 'tooMany',
       message: `At most ${MAX_RULES} rules can be active at once.`,
+    };
+  }
+  if (platform === 'unsupported') {
+    return {
+      ok: false,
+      code: 'platformUnsupported',
+      message: 'Global keyboard remapping is not supported on this platform.',
     };
   }
 
@@ -1153,7 +1484,7 @@ export function compileActiveRules(inputs: readonly RuleInput[]): CompileRulesRe
       return { ok: false, code: cond.code, ruleIndex: i, message: cond.message };
     }
 
-    const validation = validateSingleRule(spec, accepted);
+    const validation = validateSingleRule(spec, accepted, platform);
     if (!validation.ok) {
       return {
         ok: false,
@@ -1192,23 +1523,25 @@ export function compileActiveRules(inputs: readonly RuleInput[]): CompileRulesRe
       if (!held.ok) {
         return { ok: false, code: held.code, ruleIndex: i, message: held.message };
       }
-      const base: Record<string, unknown> = {
+      const aloneMods = spec.toIfAlone?.modifiers ?? 0;
+      const base: KeyMappingTapHoldRule = {
         fromKey: spec.fromKey,
+        ...(spec.toIfAlone !== undefined
+          ? {
+              toIfAlone:
+                aloneMods > 0
+                  ? { key: spec.toIfAlone.key, modifiers: aloneMods }
+                  : { key: spec.toIfAlone.key },
+            }
+          : {}),
+        ...(spec.toWhileHeld !== undefined
+          ? { toWhileHeld: spec.toWhileHeld }
+          : held.normalizedKeys
+            ? { toWhileHeldKeys: [...held.normalizedKeys] }
+            : {}),
+        ...(spec.aloneTimeoutMs !== undefined ? { aloneTimeoutMs: spec.aloneTimeoutMs } : {}),
       };
-      if (spec.toIfAlone !== undefined) {
-        const aloneMods = spec.toIfAlone.modifiers ?? 0;
-        base.toIfAlone =
-          aloneMods > 0 ? { key: spec.toIfAlone.key, modifiers: aloneMods } : { key: spec.toIfAlone.key };
-      }
-      if (spec.toWhileHeld !== undefined) {
-        base.toWhileHeld = spec.toWhileHeld;
-      } else if (held.normalizedKeys) {
-        base.toWhileHeldKeys = [...held.normalizedKeys];
-      }
-      if (spec.aloneTimeoutMs !== undefined) {
-        base.aloneTimeoutMs = spec.aloneTimeoutMs;
-      }
-      const wire = attachCondition(base, cond.ifList, cond.unlessList) as KeyMappingTapHoldRule;
+      const wire: KeyMappingTapHoldRule = attachCondition(base, cond.ifList, cond.unlessList);
       tapHoldRules.push(wire);
       accepted.push({ kind: 'tapHold', ...wire });
     }
@@ -1254,8 +1587,20 @@ export function isPresetEnabled(preset: KeyPreset, rules: readonly StoredRule[])
   return preset.rules.every((r) => enabledSet.has(ruleCanonicalKey(r)));
 }
 
+function lookupKeyAlias(
+  token: string,
+  platform: KeyMappingPlatform,
+): SupportedKeySpec | undefined {
+  // On Windows, "delete"/"del" means VK_DELETE (0x75) rather than macOS Backspace/Delete (0x33).
+  if (platform === 'windows' && (token === 'delete' || token === 'del')) {
+    return KEY_BY_CODE.get(KEY_FORWARD_DELETE);
+  }
+  return KEY_BY_ALIAS.get(token);
+}
+
 function parseChordString(
   raw: string,
+  platform: KeyMappingPlatform = 'macos',
 ):
   | { readonly ok: true; readonly key: number; readonly modifiers: number }
   | ParsedEquationError {
@@ -1279,7 +1624,7 @@ function parseChordString(
       if (KNOWN_UNSUPPORTED_KEYS.has(seg)) {
         return { ok: false, reason: 'unsupportedKey', token: seg };
       }
-      const spec = KEY_BY_ALIAS.get(seg);
+      const spec = lookupKeyAlias(seg, platform);
       if (spec !== undefined) {
         if (key !== null) {
           return { ok: false, reason: 'format', token: seg };
@@ -1298,7 +1643,7 @@ function parseChordString(
   if (KNOWN_UNSUPPORTED_KEYS.has(wholeLower)) {
     return { ok: false, reason: 'unsupportedKey', token: wholeLower };
   }
-  const wholeSpec = KEY_BY_ALIAS.get(wholeLower);
+  const wholeSpec = lookupKeyAlias(wholeLower, platform);
   if (wholeSpec !== undefined) {
     return { ok: true, key: wholeSpec.code, modifiers: 0 };
   }
@@ -1318,20 +1663,23 @@ function parseChordString(
   if (KNOWN_UNSUPPORTED_KEYS.has(remainder)) {
     return { ok: false, reason: 'unsupportedKey', token: remainder };
   }
-  const remainderSpec = KEY_BY_ALIAS.get(remainder);
+  const remainderSpec = lookupKeyAlias(remainder, platform);
   if (remainderSpec !== undefined) {
     return { ok: true, key: remainderSpec.code, modifiers };
   }
   return { ok: false, reason: 'unknownToken', token: remainder };
 }
 
-export function parseEquation(raw: string): ParsedEquationResult | ParsedEquationError {
+export function parseEquation(
+  raw: string,
+  platform: KeyMappingPlatform = 'macos',
+): ParsedEquationResult | ParsedEquationError {
   const trimmed = raw.trim();
   const match = trimmed.match(/^(.+?)(?:->|→|=)(.+)$/);
   if (!match) return { ok: false, reason: 'format' };
-  const left = parseChordString(match[1]!);
+  const left = parseChordString(match[1]!, platform);
   if (!left.ok) return left;
-  const right = parseChordString(match[2]!);
+  const right = parseChordString(match[2]!, platform);
   if (!right.ok) return right;
 
   const leftIsModOrCaps = isModifierKey(left.key) || isCapsLockKey(left.key);
@@ -1582,6 +1930,7 @@ export function computeScopeDigest(inputs: readonly RuleInput[]): string {
 export interface BuildLeaseRequestOptions {
   readonly summaryText: string;
   readonly formatMoreRules?: (remaining: number) => string;
+  readonly platform?: KeyMappingPlatform;
 }
 
 /**
@@ -1595,19 +1944,20 @@ export function buildLeaseRequest(
   options: BuildLeaseRequestOptions,
 ): LeaseRequestPayload {
   const normalized = activeRules.map(normalizeRuleInput);
+  const platform = options.platform ?? 'macos';
   const rawSummary = options.summaryText.trim() || `Remap ${normalized.length} global keyboard rules`;
   const summary = truncateUtf8(rawSummary, MAX_SUMMARY_BYTES);
 
   const details: string[] = [];
   if (normalized.length <= MAX_DETAILS_COUNT) {
     for (const rule of normalized) {
-      const line = truncateUtf8(formatRule(rule), MAX_DETAIL_BYTES);
+      const line = truncateUtf8(formatRule(rule, 'text', { platform }), MAX_DETAIL_BYTES);
       if (line) details.push(line);
     }
   } else {
     const visibleCount = MAX_DETAILS_COUNT - 1;
     for (let i = 0; i < visibleCount; i++) {
-      const line = truncateUtf8(formatRule(normalized[i]!), MAX_DETAIL_BYTES);
+      const line = truncateUtf8(formatRule(normalized[i]!, 'text', { platform }), MAX_DETAIL_BYTES);
       if (line) details.push(line);
     }
     const remaining = normalized.length - visibleCount;

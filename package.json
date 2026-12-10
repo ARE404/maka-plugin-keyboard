@@ -3,7 +3,7 @@
   "version": "0.4.1",
   "private": true,
   "type": "module",
-  "description": "Karabiner-style global keyboard remapping plugin for Maka on macOS, powered by official keyMapping v2 (Caps Lock Tap-Hold, Hyper key, standalone left/right modifiers, and per-app conditions).",
+  "description": "Global keyboard remapping plugin for Maka Desktop on macOS and Windows with modifier remaps, shortcut presets, and Karabiner-style Tap-Hold and per-app rules on macOS.",
   "license": "Apache-2.0",
   "scripts": {
     "build": "sh scripts/build.sh",

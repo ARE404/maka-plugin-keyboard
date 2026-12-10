@@ -34,17 +34,32 @@ import {
 import {
   isPresetEnabled,
   KEY_CAPS_LOCK,
+  KEY_DELETE,
   KEY_ESCAPE,
+  KEY_FORWARD_DELETE,
+  KEY_L,
   KEY_LEFT_CONTROL,
   KEY_PRESETS,
   KEY_RIGHT_COMMAND,
   KEY_RIGHT_OPTION,
   MAX_RULES,
+  MOD_COMMAND,
   MOD_CONTROL,
   MOD_HYPER,
+  MOD_OPTION,
+  WINDOWS_KEY_PRESETS,
 } from '../src/keymap.ts';
 
-function createMocks(initialRaw?: string, opts?: { readonly loadDelayMs?: number }) {
+function createMocks(
+  initialRaw?: string,
+  opts?: {
+    readonly loadDelayMs?: number;
+    readonly platform?: string;
+    readonly leaseSupported?: boolean;
+    readonly mappingSupported?: boolean;
+    readonly omitDesktopApis?: boolean;
+  },
+) {
   const store = new Map<string, string>();
   if (initialRaw !== undefined) {
     store.set('test.rules', initialRaw);
@@ -59,9 +74,11 @@ function createMocks(initialRaw?: string, opts?: { readonly loadDelayMs?: number
   let nextRequestResult: DesktopLeaseRequestResult | null = null;
   let nextApplyStatus: KeyMappingStatus | null = null;
   let nextApplyError: Error | null = null;
+  const leaseSupported = opts?.leaseSupported ?? true;
+  const mappingSupported = opts?.mappingSupported ?? true;
   let currentStatus: KeyMappingStatus = {
-    supported: true,
-    status: 'inactive',
+    supported: mappingSupported,
+    status: mappingSupported ? 'inactive' : 'unsupported',
     ruleCount: 0,
     activeLeaseId: null,
   };
@@ -122,13 +139,13 @@ function createMocks(initialRaw?: string, opts?: { readonly loadDelayMs?: number
     },
     async status() {
       return {
-        supported: true,
+        supported: leaseSupported,
         declared: true,
-        active: activeLease !== null,
-        leaseId: activeLease?.leaseId ?? null,
-        summary: activeLease?.summary ?? null,
-        scopeDigest: activeLease?.scopeDigest ?? null,
-        grantedAtMs: activeLease?.grantedAtMs ?? null,
+        active: leaseSupported && activeLease !== null,
+        leaseId: leaseSupported ? (activeLease?.leaseId ?? null) : null,
+        summary: leaseSupported ? (activeLease?.summary ?? null) : null,
+        scopeDigest: leaseSupported ? (activeLease?.scopeDigest ?? null) : null,
+        grantedAtMs: leaseSupported ? (activeLease?.grantedAtMs ?? null) : null,
       };
     },
     onRevoked(listener) {
@@ -199,8 +216,9 @@ function createMocks(initialRaw?: string, opts?: { readonly loadDelayMs?: number
   };
 
   const controller = createKeyboardController({
-    leases,
-    keyMapping,
+    platform: opts?.platform,
+    leases: opts?.omitDesktopApis ? undefined : leases,
+    keyMapping: opts?.omitDesktopApis ? undefined : keyMapping,
     storage,
     storageKey: 'test.rules',
     formatSummary: (count) => 'Remap ' + String(count) + ' shortcuts',
@@ -725,4 +743,227 @@ test('P1-5 & P2-2: compile error stores localizable error code and external leas
   assert.equal(m.controller.getState().needsReapply, false);
 
   m.controller.dispose();
+});
+
+test('Windows lifecycle: modifier + chord apply with Windows keycap details, scope change triggers re-approval, and disable revokes', async () => {
+  const m = createMocks(undefined, { platform: 'windows' });
+  m.controller.start();
+  await m.controller.refreshStatus();
+
+  assert.equal(m.controller.getState().platform, 'windows');
+  assert.equal(m.controller.getState().supported, true);
+  assert.equal(m.controller.getState().capabilities.supportsTapHold, false);
+  assert.equal(m.controller.getState().capabilities.supportsAppConditions, false);
+
+  const escPreset = WINDOWS_KEY_PRESETS.find((p) => p.id === 'capslock-to-esc')!;
+  const presetRes = await m.controller.togglePreset(escPreset);
+  assert.equal(presetRes.active, true);
+  assert.equal(presetRes.added, 1);
+
+  const addChord = await m.controller.addRule({
+    kind: 'chord',
+    fromKey: 0x04,
+    fromModifiers: MOD_CONTROL,
+    toKey: KEY_DELETE,
+    toModifiers: 0,
+  });
+  assert.equal(addChord.ok, true);
+
+  const ok1 = await m.controller.enableOrReapply();
+  assert.equal(ok1, true);
+  assert.equal(m.requestCalls.length, 1);
+  assert.deepEqual(m.requestCalls[0]!.details, ['Caps Lock → Escape', 'Ctrl+H → Backspace']);
+  assert.equal(m.applyCalls.length, 1);
+  assert.deepEqual(m.applyCalls[0]!.modifierRemaps, [{ fromKey: KEY_CAPS_LOCK, toKey: KEY_ESCAPE }]);
+  assert.deepEqual(m.applyCalls[0]!.rules, [
+    { fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: KEY_DELETE, toModifiers: 0 },
+  ]);
+  assert.equal(m.applyCalls[0]!.tapHoldRules, undefined);
+
+  const addWinMod = await m.controller.addRule({
+    kind: 'modifier',
+    fromKey: KEY_RIGHT_COMMAND,
+    toKey: KEY_RIGHT_OPTION,
+  });
+  assert.equal(addWinMod.ok, true);
+  assert.equal(m.controller.getState().needsReapply, true);
+
+  const ok2 = await m.controller.enableOrReapply();
+  assert.equal(ok2, true);
+  assert.equal(m.requestCalls.length, 2);
+  assert.notEqual(m.requestCalls[0]!.scopeDigest, m.requestCalls[1]!.scopeDigest);
+  assert.equal(m.controller.getState().needsReapply, false);
+
+  await m.controller.disable();
+  assert.equal(m.getDeactivateCalls(), 1);
+  assert.equal(m.revokeCalls.length, 1);
+  assert.equal(m.controller.getState().leaseActive, false);
+
+  m.controller.dispose();
+});
+
+test('Windows older host (supported === false) is distinguished cleanly from supported Windows host', async () => {
+  const m1 = createMocks(undefined, {
+    platform: 'windows',
+    leaseSupported: false,
+    mappingSupported: true,
+  });
+  m1.controller.start();
+  await m1.controller.refreshStatus();
+  assert.equal(m1.controller.getState().platform, 'windows');
+  assert.equal(m1.controller.getState().supported, false);
+  assert.equal(m1.controller.getState().mappingStatus.status, 'unsupported');
+  m1.controller.dispose();
+
+  const m2 = createMocks(undefined, {
+    platform: 'windows',
+    leaseSupported: true,
+    mappingSupported: false,
+  });
+  m2.controller.start();
+  await m2.controller.refreshStatus();
+  assert.equal(m2.controller.getState().supported, false);
+  assert.equal(m2.controller.getState().mappingStatus.status, 'unsupported');
+  m2.controller.dispose();
+
+  const m3 = createMocks(undefined, {
+    platform: 'windows',
+    omitDesktopApis: true,
+  });
+  m3.controller.start();
+  await m3.controller.refreshStatus();
+  assert.equal(m3.controller.getState().supported, false);
+  assert.equal(m3.controller.getState().mappingStatus.status, 'unsupported');
+  assert.equal(await m3.controller.enableOrReapply(), false);
+  assert.equal(m3.controller.getState().lastDenialReason, 'unsupported');
+  m3.controller.dispose();
+});
+
+test('Windows preserves stored app-filtered, tapHold, and reserved rules without deleting or widening scope', async () => {
+  const mixedStorage = JSON.stringify({
+    version: 3,
+    rules: [
+      {
+        id: 'mac-scoped',
+        kind: 'chord',
+        fromKey: 0x26,
+        fromModifiers: MOD_CONTROL,
+        toKey: 0x7d,
+        toModifiers: 0,
+        frontmostApplicationIf: ['com.apple.Terminal'],
+        enabled: true,
+      },
+      {
+        id: 'mac-taphold',
+        kind: 'tapHold',
+        fromKey: KEY_CAPS_LOCK,
+        toIfAlone: { key: KEY_ESCAPE },
+        toWhileHeldKeys: [KEY_LEFT_CONTROL],
+        aloneTimeoutMs: 250,
+        enabled: true,
+      },
+      {
+        id: 'win-reserved-cad',
+        kind: 'chord',
+        fromKey: KEY_FORWARD_DELETE,
+        fromModifiers: MOD_CONTROL | MOD_OPTION,
+        toKey: KEY_ESCAPE,
+        toModifiers: 0,
+        enabled: true,
+      },
+      {
+        id: 'win-reserved-lock',
+        kind: 'chord',
+        fromKey: KEY_L,
+        fromModifiers: MOD_COMMAND,
+        toKey: KEY_ESCAPE,
+        toModifiers: 0,
+        enabled: true,
+      },
+      {
+        id: 'win-ok',
+        kind: 'chord',
+        fromKey: 0x05,
+        fromModifiers: MOD_CONTROL,
+        toKey: KEY_ESCAPE,
+        toModifiers: 0,
+        enabled: true,
+      },
+    ],
+  });
+
+  const m = createMocks(mixedStorage, { platform: 'windows' });
+  m.controller.start();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(m.controller.getState().rules.length, 5);
+  assert.deepEqual(m.controller.getState().rules[0]!.frontmostApplicationIf, ['com.apple.terminal']);
+  assert.deepEqual(m.controller.getState().incompatibleEnabledRuleIds, [
+    'mac-scoped',
+    'mac-taphold',
+    'win-reserved-cad',
+    'win-reserved-lock',
+  ]);
+
+  const blocked = await m.controller.enableOrReapply();
+  assert.equal(blocked, false);
+  assert.equal(m.controller.getState().error, 'windowsAppConditionUnsupported');
+  assert.equal(m.requestCalls.length, 0);
+  assert.equal(m.applyCalls.length, 0);
+  assert.equal(m.controller.getState().rules.length, 5);
+
+  for (const id of ['mac-scoped', 'mac-taphold', 'win-reserved-cad', 'win-reserved-lock']) {
+    const toggledOff = await m.controller.toggleRule(id);
+    assert.equal(toggledOff.ok, true);
+  }
+  assert.equal(m.controller.getState().rules.length, 5);
+  assert.deepEqual(m.controller.getState().incompatibleEnabledRuleIds, []);
+
+  const retryScoped = await m.controller.toggleRule('mac-scoped');
+  assert.equal(retryScoped.ok, false);
+  assert.equal(retryScoped.error, 'windowsAppConditionUnsupported');
+  const retryTapHold = await m.controller.toggleRule('mac-taphold');
+  assert.equal(retryTapHold.ok, false);
+  assert.equal(retryTapHold.error, 'windowsTapHoldUnsupported');
+  const retryCad = await m.controller.toggleRule('win-reserved-cad');
+  assert.equal(retryCad.ok, false);
+  assert.equal(retryCad.error, 'windowsReservedCtrlAltDel');
+  const retryWinL = await m.controller.toggleRule('win-reserved-lock');
+  assert.equal(retryWinL.ok, false);
+  assert.equal(retryWinL.error, 'windowsReservedWinL');
+
+  const applied = await m.controller.enableOrReapply();
+  assert.equal(applied, true);
+  assert.equal(m.applyCalls.length, 1);
+  assert.deepEqual(m.applyCalls[0]!.rules, [
+    { fromKey: 0x05, fromModifiers: MOD_CONTROL, toKey: KEY_ESCAPE, toModifiers: 0 },
+  ]);
+  const persisted = JSON.parse(m.store.get('test.rules')!);
+  assert.equal(persisted.rules.length, 5);
+  assert.deepEqual(persisted.rules[0].frontmostApplicationIf, ['com.apple.terminal']);
+
+  const macPreset = KEY_PRESETS.find((p) => p.id === 'capslock-esc-ctrl')!;
+  const presetReject = await m.controller.togglePreset(macPreset);
+  assert.equal(presetReject.active, false);
+  assert.equal(presetReject.error, 'windowsTapHoldUnsupported');
+
+  const addWinL = await m.controller.addRule({
+    kind: 'chord',
+    fromKey: KEY_L,
+    fromModifiers: MOD_COMMAND,
+    toKey: KEY_ESCAPE,
+    toModifiers: 0,
+  });
+  assert.equal(addWinL.ok, false);
+  assert.equal(addWinL.error, 'windowsReservedWinL');
+
+  m.controller.dispose();
+
+  const macMock = createMocks(mixedStorage, { platform: 'macos' });
+  macMock.controller.start();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(macMock.controller.getState().incompatibleRules.length, 0);
+  assert.equal(await macMock.controller.enableOrReapply(), true);
+  assert.equal(macMock.applyCalls[0]!.tapHoldRules!.length, 1);
+  macMock.controller.dispose();
 });

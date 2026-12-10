@@ -181,28 +181,63 @@ after(() => {
   }
 });
 
-function activateWithMockDesktop() {
+function activateWithMockDesktop(opts?: {
+  readonly supported?: boolean;
+  readonly initialStorage?: string;
+}) {
   harness.storage.clear();
+  if (opts?.initialStorage !== undefined) {
+    harness.storage.set('maka.keyboard.rules', opts.initialStorage);
+  }
+  const supported = opts?.supported ?? true;
   const activation = uiModule.activate({
     desktop: {
       leases: {
         async request() {
-          return { granted: false, reason: 'userDenied' };
+          return { status: 'denied', reason: supported ? 'userDenied' : 'unsupported' };
         },
-        async revoke() {},
+        async revoke() {
+          return { revoked: false };
+        },
+        async status() {
+          return {
+            supported,
+            declared: true,
+            active: false,
+            leaseId: null,
+            summary: null,
+            scopeDigest: null,
+            grantedAtMs: null,
+          };
+        },
         onRevoked() {
           return () => {};
         },
       },
       keyMapping: {
-        async getStatus() {
-          return { status: 'inactive', ruleCount: 0 };
+        async status() {
+          return {
+            supported,
+            status: supported ? 'inactive' : 'unsupported',
+            ruleCount: 0,
+            activeLeaseId: null,
+          };
         },
         async apply() {
-          return { status: 'inactive', ruleCount: 0 };
+          return {
+            supported,
+            status: supported ? 'inactive' : 'unsupported',
+            ruleCount: 0,
+            activeLeaseId: null,
+          };
         },
         async deactivate() {
-          return { status: 'inactive', ruleCount: 0 };
+          return {
+            supported,
+            status: supported ? 'inactive' : 'unsupported',
+            ruleCount: 0,
+            activeLeaseId: null,
+          };
         },
       },
     },
@@ -279,7 +314,7 @@ test('exports.tool.render destructures { input } from RuntimeView props and call
   }
 });
 
-test('exports.tool.render respects macOS desktop guard and skips attach on non-macOS or terminal', () => {
+test('exports.tool.render attaches on macOS and Windows desktop, and skips Linux or terminal', () => {
   const { activation, dispose } = activateWithMockDesktop();
   try {
     const { tool } = activation.exports;
@@ -307,10 +342,123 @@ test('exports.tool.render respects macOS desktop guard and skips attach on non-m
     harness.platform.idiom = 'terminal';
     assert.equal(tool.render(runtimeViewProps), null);
     assert.equal(attachCalls, 0);
+
+    harness.platform.os = 'windows';
+    harness.platform.idiom = 'terminal';
+    assert.equal(tool.render(runtimeViewProps), null);
+    assert.equal(attachCalls, 0);
+
+    harness.platform.os = 'windows';
+    harness.platform.idiom = 'desktop';
+    assert.equal(tool.render(runtimeViewProps), null);
+    assert.equal(attachCalls, 1);
   } finally {
     harness.platform.os = 'macos';
     harness.platform.idiom = 'desktop';
     dispose();
+  }
+});
+
+test('Windows desktop launcher formats Windows keycaps, blocks reserved chords, and handles older unsupported hosts', async () => {
+  harness.platform.os = 'windows';
+  harness.platform.idiom = 'desktop';
+
+  const supportedRun = activateWithMockDesktop({ supported: true });
+  try {
+    await new Promise((r) => setTimeout(r, 10));
+    let attached: {
+      entries(): readonly { id: string; title: string; run(): void }[];
+      items?(): readonly { id: string; detail?: string; run(): void }[];
+    } | null = null;
+    let currentQuery = 'remap ctrl+h = backspace';
+    supportedRun.activation.exports.tool.render({
+      input: {
+        query: () => currentQuery,
+        report: () => {},
+        openSettings: () => {},
+        attach: (reg: NonNullable<typeof attached>) => {
+          attached = reg;
+        },
+      },
+    });
+    assert.ok(attached);
+
+    const validItems = attached.items?.() ?? [];
+    assert.equal(validItems.length, 1);
+    assert.equal(validItems[0]?.id, 'add-equation');
+    assert.equal(validItems[0]?.detail, 'Ctrl+H → Backspace');
+
+    currentQuery = 'remap win+shift+l = f1';
+    const winShiftLItems = attached.items?.() ?? [];
+    assert.equal(winShiftLItems.length, 1);
+    assert.equal(winShiftLItems[0]?.id, 'add-equation');
+    assert.equal(winShiftLItems[0]?.detail, 'Shift+Win+L → F1');
+
+    currentQuery = 'remap ctrl+alt+delete = f1';
+    const cadItems = attached.items?.() ?? [];
+    assert.equal(cadItems.length, 1);
+    assert.equal(cadItems[0]?.id, 'incompatible-equation');
+
+    currentQuery = 'remap win+l = esc';
+    const winLItems = attached.items?.() ?? [];
+    assert.equal(winLItems.length, 1);
+    assert.equal(winLItems[0]?.id, 'incompatible-equation');
+  } finally {
+    supportedRun.dispose();
+  }
+
+  const oldHostRun = activateWithMockDesktop({ supported: false });
+  try {
+    await new Promise((r) => setTimeout(r, 10));
+    let attached: {
+      items?(): readonly { id: string; detail?: string; run(): void }[];
+    } | null = null;
+    oldHostRun.activation.exports.tool.render({
+      input: {
+        query: () => 'remap capslock = esc',
+        report: () => {},
+        attach: (reg: NonNullable<typeof attached>) => {
+          attached = reg;
+        },
+      },
+    });
+    assert.ok(attached);
+    const items = attached.items?.() ?? [];
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, 'unsupported-host');
+    assert.ok(oldHostRun.activation.exports.preferences.render());
+  } finally {
+    oldHostRun.dispose();
+  }
+  const storedMacRules = JSON.stringify({
+    version: 3,
+    rules: [
+      {
+        id: 'mac-only-1',
+        kind: 'tapHold',
+        fromKey: 0x39,
+        toIfAlone: { key: 0x35 },
+        toWhileHeldKeys: [0x3b],
+        aloneTimeoutMs: 250,
+        frontmostApplicationIf: ['com.apple.Terminal'],
+        enabled: true,
+      },
+    ],
+  });
+  const storedRun = activateWithMockDesktop({
+    supported: true,
+    initialStorage: storedMacRules,
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(storedRun.activation.exports.preferences.render());
+    const persisted = JSON.parse(harness.storage.get('maka.keyboard.rules')!);
+    assert.equal(persisted.rules.length, 1);
+    assert.deepEqual(persisted.rules[0].frontmostApplicationIf, ['com.apple.Terminal']);
+  } finally {
+    harness.platform.os = 'macos';
+    harness.platform.idiom = 'desktop';
+    storedRun.dispose();
   }
 });
 

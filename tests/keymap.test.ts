@@ -21,28 +21,41 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   afterKeyword,
+  buildLeaseRequest,
+  checkRulePlatformCompatibility,
   COMMON_APP_BUNDLES,
   compileActiveRules,
+  computeScopeDigest,
   DEFAULT_ALONE_TIMEOUT_MS,
   formatChord,
   formatRule,
   formatRuleEquation,
+  getKeyLabel,
+  getModifierOptions,
+  getPlatformCapabilities,
+  getPresetsForPlatform,
   isCapsLockKey,
   isModifierKey,
   isRegularKey,
   isSupportedKey,
   isValidBundleId,
   KEY_CAPS_LOCK,
+  KEY_DELETE,
   KEY_ESCAPE,
+  KEY_FORWARD_DELETE,
+  KEY_L,
+  KEY_LEFT_COMMAND,
   KEY_LEFT_CONTROL,
   KEY_LEFT_OPTION,
   KEY_PRESETS,
+  KEY_RETURN,
   KEY_RIGHT_COMMAND,
   KEY_RIGHT_CONTROL,
   KEY_RIGHT_OPTION,
   MAX_APP_CONDITIONS_PER_RULE,
   MAX_RULES,
   MOD_COMMAND,
+  WINDOWS_KEY_PRESETS,
   MOD_CONTROL,
   MOD_HYPER,
   MOD_OPTION,
@@ -621,4 +634,266 @@ test('parseStoredState supports v3, 100% lossless v0.3.0 (v2) migration, and leg
   assert.equal(migratedV1.rules[0]!.kind, 'chord');
   assert.equal(migratedV1.rules[0]!.fromKey, 0x05);
   assert.equal(migratedV1.rules[0]!.toKey, KEY_ESCAPE);
+});
+
+test('platform capability matrix distinguishes macOS, Windows, and unsupported platforms', () => {
+  const mac = getPlatformCapabilities('macos');
+  assert.equal(mac.platform, 'macos');
+  assert.equal(mac.supportsKeyMapping, true);
+  assert.equal(mac.supportsTapHold, true);
+  assert.equal(mac.supportsAppConditions, true);
+  assert.equal(mac.hasReservedSystemChords, false);
+  assert.equal(mac.requiresOsPermissions, true);
+
+  const win = getPlatformCapabilities('windows');
+  assert.equal(win.platform, 'windows');
+  assert.equal(win.supportsKeyMapping, true);
+  assert.equal(win.supportsTapHold, false);
+  assert.equal(win.supportsAppConditions, false);
+  assert.equal(win.hasReservedSystemChords, true);
+  assert.equal(win.requiresOsPermissions, false);
+
+  const linux = getPlatformCapabilities('linux');
+  assert.equal(linux.platform, 'unsupported');
+  assert.equal(linux.supportsKeyMapping, false);
+  assert.equal(linux.supportsTapHold, false);
+  assert.equal(linux.supportsAppConditions, false);
+});
+
+test('Windows keycaps map Command to Win (never Ctrl) and distinguish Delete vs Backspace', () => {
+  assert.deepEqual(
+    getModifierOptions('windows').map((m) => m.name),
+    ['Ctrl', 'Alt', 'Shift', 'Win'],
+  );
+  assert.deepEqual(
+    getModifierOptions('macos').map((m) => m.name),
+    ['Ctrl', 'Option', 'Shift', 'Cmd'],
+  );
+
+  assert.equal(getKeyLabel(KEY_LEFT_COMMAND, 'windows'), 'Left Win');
+  assert.equal(getKeyLabel(KEY_RIGHT_COMMAND, 'windows'), 'Right Win');
+  assert.equal(getKeyLabel(KEY_LEFT_OPTION, 'windows'), 'Left Alt');
+  assert.equal(getKeyLabel(KEY_RIGHT_OPTION, 'windows'), 'Right Alt');
+  assert.equal(getKeyLabel(KEY_DELETE, 'windows'), 'Backspace');
+  assert.equal(getKeyLabel(KEY_FORWARD_DELETE, 'windows'), 'Delete');
+  assert.equal(getKeyLabel(KEY_RETURN, 'windows'), 'Enter');
+
+  assert.equal(getKeyLabel(KEY_LEFT_COMMAND, 'macos'), 'Left Cmd');
+  assert.equal(getKeyLabel(KEY_DELETE, 'macos'), 'Delete');
+  assert.equal(getKeyLabel(KEY_FORWARD_DELETE, 'macos'), 'Fwd Del');
+  assert.equal(getKeyLabel(KEY_RETURN, 'macos'), 'Return');
+
+  assert.equal(
+    formatChord(0x0e, MOD_COMMAND | MOD_OPTION, 'text', 'windows'),
+    'Alt+Win+E',
+  );
+  assert.equal(
+    formatRule(
+      { kind: 'modifier', fromKey: KEY_RIGHT_COMMAND, toKey: KEY_RIGHT_OPTION },
+      'text',
+      { platform: 'windows' },
+    ),
+    'Right Win → Right Alt',
+  );
+
+  const winDel = parseEquation('Ctrl+Alt+Delete = F1', 'windows');
+  assert.equal(winDel.ok, true);
+  if (winDel.ok && winDel.rule.kind === 'chord') {
+    assert.equal(winDel.rule.fromKey, KEY_FORWARD_DELETE);
+    assert.equal(winDel.rule.fromModifiers, MOD_CONTROL | MOD_OPTION);
+  }
+
+  const winBack = parseEquation('Ctrl+H = Backspace', 'windows');
+  assert.equal(winBack.ok, true);
+  if (winBack.ok && winBack.rule.kind === 'chord') {
+    assert.equal(winBack.rule.toKey, KEY_DELETE);
+    assert.equal(formatRuleEquation(winBack.rule, 'windows'), 'Ctrl+H = Backspace');
+  }
+
+  const winMod = parseEquation('Left Win = Left Alt', 'windows');
+  assert.equal(winMod.ok, true);
+  if (winMod.ok && winMod.rule.kind === 'modifier') {
+    assert.equal(winMod.rule.fromKey, KEY_LEFT_COMMAND);
+    assert.equal(winMod.rule.toKey, KEY_LEFT_OPTION);
+  }
+
+  const macDel = parseEquation('Ctrl+H = Delete', 'macos');
+  assert.equal(macDel.ok, true);
+  if (macDel.ok && macDel.rule.kind === 'chord') {
+    assert.equal(macDel.rule.toKey, KEY_DELETE);
+  }
+});
+
+test('Windows compatibility validation rejects app filters, tapHold, and reserved chords without stripping', () => {
+  const validWin = compileActiveRules(
+    [
+      { kind: 'modifier', fromKey: KEY_CAPS_LOCK, toKey: KEY_ESCAPE },
+      { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: KEY_DELETE, toModifiers: 0 },
+    ],
+    'windows',
+  );
+  assert.equal(validWin.ok, true);
+  if (validWin.ok) {
+    assert.equal(validWin.rules.length, 1);
+    assert.equal(validWin.modifierRemaps.length, 1);
+    assert.equal(validWin.tapHoldRules.length, 0);
+  }
+
+  const tapHoldRule: RuleSpec = {
+    kind: 'tapHold',
+    fromKey: KEY_CAPS_LOCK,
+    toIfAlone: { key: KEY_ESCAPE },
+    toWhileHeldKeys: [KEY_LEFT_CONTROL],
+  };
+  assert.deepEqual(checkRulePlatformCompatibility(tapHoldRule, 'windows'), {
+    compatible: false,
+    issues: ['windowsTapHoldUnsupported'],
+  });
+  const compiledTapHold = compileActiveRules([tapHoldRule], 'windows');
+  assert.equal(compiledTapHold.ok, false);
+  if (!compiledTapHold.ok) assert.equal(compiledTapHold.code, 'windowsTapHoldUnsupported');
+
+  const scopedChord: RuleSpec = {
+    kind: 'chord',
+    fromKey: 0x26,
+    fromModifiers: MOD_CONTROL,
+    toKey: 0x7d,
+    toModifiers: 0,
+    frontmostApplicationIf: ['com.apple.Terminal'],
+  };
+  const scopedMod: RuleSpec = {
+    kind: 'modifier',
+    fromKey: KEY_CAPS_LOCK,
+    toKey: KEY_LEFT_CONTROL,
+    frontmostApplicationUnless: ['com.apple.dt.Xcode'],
+  };
+  for (const rule of [scopedChord, scopedMod]) {
+    const compat = checkRulePlatformCompatibility(rule, 'windows');
+    assert.equal(compat.compatible, false);
+    assert.deepEqual(compat.issues, ['windowsAppConditionUnsupported']);
+    const compiled = compileActiveRules([rule], 'windows');
+    assert.equal(compiled.ok, false);
+    if (!compiled.ok) assert.equal(compiled.code, 'windowsAppConditionUnsupported');
+  }
+
+  const reservedCases: Array<{ rule: RuleSpec; expected: string }> = [
+    {
+      rule: {
+        kind: 'chord',
+        fromKey: KEY_FORWARD_DELETE,
+        fromModifiers: MOD_CONTROL | MOD_OPTION,
+        toKey: KEY_ESCAPE,
+        toModifiers: 0,
+      },
+      expected: 'windowsReservedCtrlAltDel',
+    },
+    {
+      rule: {
+        kind: 'chord',
+        fromKey: KEY_ESCAPE,
+        fromModifiers: MOD_CONTROL,
+        toKey: KEY_FORWARD_DELETE,
+        toModifiers: MOD_CONTROL | MOD_OPTION | MOD_SHIFT,
+      },
+      expected: 'windowsReservedCtrlAltDel',
+    },
+    {
+      rule: {
+        kind: 'chord',
+        fromKey: KEY_L,
+        fromModifiers: MOD_COMMAND,
+        toKey: KEY_ESCAPE,
+        toModifiers: 0,
+      },
+      expected: 'windowsReservedWinL',
+    },
+    {
+      rule: {
+        kind: 'chord',
+        fromKey: 0x05,
+        fromModifiers: MOD_CONTROL,
+        toKey: KEY_L,
+        toModifiers: MOD_COMMAND,
+      },
+      expected: 'windowsReservedWinL',
+    },
+  ];
+  for (const { rule, expected } of reservedCases) {
+    const res = compileActiveRules([rule], 'windows');
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, expected);
+    assert.equal(compileActiveRules([rule], 'macos').ok, true);
+  }
+
+  const allowedWinLVariants: RuleSpec[] = [
+    {
+      kind: 'chord',
+      fromKey: KEY_L,
+      fromModifiers: MOD_COMMAND | MOD_SHIFT,
+      toKey: KEY_ESCAPE,
+      toModifiers: 0,
+    },
+    {
+      kind: 'chord',
+      fromKey: KEY_L,
+      fromModifiers: MOD_COMMAND | MOD_CONTROL,
+      toKey: KEY_ESCAPE,
+      toModifiers: 0,
+    },
+    {
+      kind: 'chord',
+      fromKey: KEY_L,
+      fromModifiers: MOD_COMMAND | MOD_OPTION,
+      toKey: KEY_ESCAPE,
+      toModifiers: 0,
+    },
+    {
+      kind: 'chord',
+      fromKey: 0x05,
+      fromModifiers: MOD_CONTROL,
+      toKey: KEY_L,
+      toModifiers: MOD_COMMAND | MOD_SHIFT,
+    },
+  ];
+  for (const rule of allowedWinLVariants) {
+    assert.equal(compileActiveRules([rule], 'windows').ok, true);
+  }
+});
+
+test('Windows presets compile cleanly on Windows and exclude tapHold, app filters, and macOS-only presets', () => {
+  const winPresets = getPresetsForPlatform('windows');
+  assert.equal(winPresets, WINDOWS_KEY_PRESETS);
+  assert.ok(winPresets.length >= 6);
+  assert.equal(winPresets.some((p) => p.id === 'capslock-to-esc'), true);
+  assert.equal(winPresets.some((p) => p.id === 'capslock-to-ctrl'), true);
+  assert.equal(winPresets.some((p) => p.id === 'windows-editing'), false);
+
+  for (const preset of winPresets) {
+    const res = compileActiveRules(preset.rules, 'windows');
+    assert.equal(res.ok, true, 'Windows preset failed to compile: ' + preset.id);
+    if (res.ok) {
+      assert.equal(res.tapHoldRules.length, 0);
+    }
+    for (const rule of preset.rules) {
+      assert.equal(rule.frontmostApplicationIf, undefined);
+      assert.equal(rule.frontmostApplicationUnless, undefined);
+    }
+  }
+
+  const sampleRules: RuleSpec[] = [
+    { kind: 'modifier', fromKey: KEY_RIGHT_COMMAND, toKey: KEY_RIGHT_OPTION },
+    { kind: 'chord', fromKey: 0x04, fromModifiers: MOD_CONTROL, toKey: KEY_DELETE, toModifiers: 0 },
+  ];
+  const winLease = buildLeaseRequest(sampleRules, {
+    summaryText: 'Remap 2 global keyboard shortcuts on Windows',
+    platform: 'windows',
+  });
+  const macLease = buildLeaseRequest(sampleRules, {
+    summaryText: 'Remap 2 global keyboard shortcuts on macOS',
+    platform: 'macos',
+  });
+  assert.deepEqual(winLease.details, ['Right Win → Right Alt', 'Ctrl+H → Backspace']);
+  assert.deepEqual(macLease.details, ['Right Cmd → Right Option', 'Ctrl+H → Delete']);
+  assert.equal(winLease.scopeDigest, computeScopeDigest(sampleRules));
+  assert.equal(winLease.scopeDigest, macLease.scopeDigest);
 });

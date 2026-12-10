@@ -1,6 +1,6 @@
 {
   "name": "maka-plugin-keyboard",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Global keyboard remapping plugin for Maka Desktop on macOS and Windows with modifier remaps, shortcut presets, and Karabiner-style Tap-Hold and per-app rules on macOS.",

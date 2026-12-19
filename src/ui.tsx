@@ -99,9 +99,11 @@ import {
   PILL,
   quietFocusStyle,
   radius,
+  bindTheme,
   SectionCard,
   StatusPill,
   ToggleChip,
+  type WorkbenchTheme,
 } from './theme';
 
 type QuickToolInput = {
@@ -136,6 +138,9 @@ type UiActivationContext = {
     readonly deployment?: unknown;
   };
   readonly instance?: unknown;
+  readonly ui?: {
+    readonly theme?: WorkbenchTheme;
+  };
   readonly desktop?: {
     readonly leases?: DesktopLeasesApi;
     readonly keyMapping?: KeyMappingApi;
@@ -2254,6 +2259,7 @@ function KeyboardLauncherTool(props: {
 }
 
 export function activate(context: UiActivationContext) {
+  const unbindTheme = bindTheme(context.ui?.theme ?? null);
   const capabilities = getPlatformCapabilities(platform.os);
   const controller = createKeyboardController({
     platform: platform.os,
@@ -2275,6 +2281,7 @@ export function activate(context: UiActivationContext) {
   cleanup(() => {
     unsubscribe();
     controller.dispose();
+    unbindTheme();
   });
 
   return {

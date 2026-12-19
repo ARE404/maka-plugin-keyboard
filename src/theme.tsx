@@ -73,38 +73,140 @@ const LIGHT = {
   selected: '#1a6aa81a',
 } as const;
 
-const isDark = () => platform.idiom === 'terminal' || colorScheme() !== 'light';
+export interface WorkbenchThemeColors {
+  readonly background?: string;
+  readonly surface?: string;
+  readonly raised?: string;
+  readonly text?: string;
+  readonly secondary?: string;
+  readonly muted?: string;
+  readonly accent?: string;
+  readonly accentHover?: string;
+  readonly accentText?: string;
+  readonly onAccent?: string;
+  readonly action?: string;
+  readonly actionHover?: string;
+  readonly onAction?: string;
+  readonly success?: string;
+  readonly danger?: string;
+  readonly warning?: string;
+  readonly line?: string;
+  readonly lineSoft?: string;
+  readonly pressed?: string;
+  readonly panel?: string;
+  readonly card?: string;
+}
+
+export interface WorkbenchTheme {
+  isDark?(): boolean;
+  readonly colors?: WorkbenchThemeColors;
+  radius?(n: number): number;
+  lineWidth?(): number;
+}
+
+let boundTheme: WorkbenchTheme | null = null;
+
+export function bindTheme(theme?: WorkbenchTheme | null): () => void {
+  const next = theme ?? null;
+  boundTheme = next;
+  return () => {
+    if (boundTheme === next) boundTheme = null;
+  };
+}
+
+const isDark = () => {
+  if (boundTheme?.isDark) return boundTheme.isDark();
+  return platform.idiom === 'terminal' || colorScheme() !== 'light';
+};
 const palette = () => (isDark() ? DARK : LIGHT);
 
+function withAlpha(color: string, alphaHex: string, fallback: string): string {
+  if (/^#[0-9a-fA-F]{6}$/.test(color)) return color + alphaHex;
+  if (/^#[0-9a-fA-F]{3}$/.test(color)) {
+    const [, r, g, b] = color;
+    return `#${r}${r}${g}${g}${b}${b}${alphaHex}`;
+  }
+  return fallback;
+}
+
 export const C = {
-  get panel() { return palette().background; },
-  get card() { return isDark() ? DARK.raised : LIGHT.surface; },
-  get surface() { return palette().surface; },
-  get text() { return palette().text; },
-  get secondary() { return palette().secondary; },
-  get muted() { return palette().muted; },
-  get accent() { return palette().accent; },
-  get onAccent() { return palette().onAccent; },
-  get action() { return palette().action; },
-  get actionHover() { return palette().actionHover; },
-  get onAction() { return palette().onAction; },
-  get success() { return palette().success; },
-  get successFill() { return palette().successFill; },
-  get danger() { return palette().danger; },
-  get dangerFill() { return palette().dangerFill; },
-  get dangerHover() { return palette().dangerHover; },
-  get warning() { return palette().warning; },
-  get warningFill() { return palette().warningFill; },
-  get line() { return palette().line; },
-  get lineSoft() { return palette().lineSoft; },
-  get hover() { return palette().hover; },
-  get active() { return palette().active; },
-  get selected() { return palette().selected; },
+  get panel() {
+    return boundTheme?.colors?.panel ?? boundTheme?.colors?.background ?? palette().background;
+  },
+  get card() {
+    return boundTheme?.colors?.card ?? (isDark() ? DARK.raised : LIGHT.surface);
+  },
+  get surface() {
+    return boundTheme?.colors?.surface ?? palette().surface;
+  },
+  get text() {
+    return boundTheme?.colors?.text ?? palette().text;
+  },
+  get secondary() {
+    return boundTheme?.colors?.secondary ?? palette().secondary;
+  },
+  get muted() {
+    return boundTheme?.colors?.muted ?? palette().muted;
+  },
+  get accent() {
+    return boundTheme?.colors?.accent ?? palette().accent;
+  },
+  get onAccent() {
+    return boundTheme?.colors?.onAccent ?? palette().onAccent;
+  },
+  get action() {
+    return boundTheme?.colors?.action ?? palette().action;
+  },
+  get actionHover() {
+    return boundTheme?.colors?.actionHover ?? palette().actionHover;
+  },
+  get onAction() {
+    return boundTheme?.colors?.onAction ?? palette().onAction;
+  },
+  get success() {
+    return boundTheme?.colors?.success ?? palette().success;
+  },
+  get successFill() {
+    return withAlpha(C.success, isDark() ? '1c' : '14', palette().successFill);
+  },
+  get danger() {
+    return boundTheme?.colors?.danger ?? palette().danger;
+  },
+  get dangerFill() {
+    return withAlpha(C.danger, isDark() ? '1e' : '14', palette().dangerFill);
+  },
+  get dangerHover() {
+    return withAlpha(C.danger, isDark() ? '30' : '22', palette().dangerHover);
+  },
+  get warning() {
+    return boundTheme?.colors?.warning ?? palette().warning;
+  },
+  get warningFill() {
+    return withAlpha(C.warning, isDark() ? '1e' : '14', palette().warningFill);
+  },
+  get line() {
+    return boundTheme?.colors?.line ?? palette().line;
+  },
+  get lineSoft() {
+    return boundTheme?.colors?.lineSoft ?? palette().lineSoft;
+  },
+  get hover() {
+    return withAlpha(C.text, isDark() ? '14' : '0d', palette().hover);
+  },
+  get active() {
+    return (
+      boundTheme?.colors?.pressed ??
+      withAlpha(C.text, isDark() ? '22' : '17', palette().active)
+    );
+  },
+  get selected() {
+    return withAlpha(C.accent, isDark() ? '24' : '1a', palette().selected);
+  },
 };
 
 export const PILL = 999;
-export const radius = (n: number) => n;
-export const lineWidth = () => 1;
+export const radius = (n: number) => (boundTheme?.radius ? boundTheme.radius(n) : n);
+export const lineWidth = () => (boundTheme?.lineWidth ? boundTheme.lineWidth() : 1);
 
 export const fontSizes = {
   caption: 11,
